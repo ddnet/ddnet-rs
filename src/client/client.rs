@@ -415,6 +415,7 @@ struct ClientNativeImpl {
     votes: Votes,
 
     menu_map: ClientMapLoading,
+    menu_map_name: String,
 
     global_binds: Binds<BindActionsHotkey>,
 
@@ -551,6 +552,65 @@ impl ClientNativeImpl {
     fn on_msaa_change(&mut self) {
         self.graphics
             .multi_sampling(self.config.engine.gl.msaa_samples);
+    }
+
+    fn load_menu_map(
+        name: &str,
+        sound: &SoundManager,
+        graphics: &Graphics,
+        graphics_backend: &Rc<GraphicsBackend>,
+        time: &SteadyClock,
+        io: &Io,
+        thread_pool: &Arc<ThreadPool>,
+        config: &ConfigEngine,
+        font_data: &FontDefinitions,
+    ) -> ClientMapLoading {
+        let menu_map_path = format!("themes/{name}");
+        ClientMapLoading::new(
+            sound,
+            graphics,
+            graphics_backend,
+            time,
+            menu_map_path.as_ref(),
+            &"day".try_into().unwrap(),
+            None,
+            io,
+            thread_pool,
+            GameModification::Native,
+            true,
+            &config.dbg,
+            Default::default(),
+            RenderGameCreateOptions {
+                physics_group_name: "vanilla".try_into().unwrap(),
+                resource_http_download_url: None,
+                resource_download_server: None,
+                fonts: font_data.clone(),
+                sound_props: Default::default(),
+                render_mod: RenderModTy::Native,
+                required_resources: Default::default(),
+                client_local_infos: Default::default(),
+            },
+            Default::default(),
+        )
+    }
+
+    fn on_menu_background_change(&mut self) {
+        let name = &self.config.game.menu.background_map;
+        if self.menu_map_name == *name {
+            return;
+        }
+        self.menu_map_name.clone_from(name);
+        self.menu_map = Self::load_menu_map(
+            name,
+            &self.sound,
+            &self.graphics,
+            &self.graphics_backend,
+            &self.time,
+            &self.io,
+            &self.thread_pool,
+            &self.config.engine,
+            &self.font_data,
+        );
     }
 
     #[instrument(level = "trace", skip_all)]
@@ -1780,6 +1840,7 @@ impl ClientNativeImpl {
                         UiEvent::MsaaChanged => {
                             self.on_msaa_change();
                         }
+                        UiEvent::MenuBackgroundChanged => self.on_menu_background_change(),
                         UiEvent::VoteKickPlayer(key) => {
                             if let Game::Active(game) = &mut self.game
                                 && let Some((player_id, _)) =
@@ -2288,6 +2349,7 @@ impl ClientNativeImpl {
         events: Vec<LocalConsoleEvent>,
         depth: usize,
     ) {
+        let mut menu_background_changed = false;
         for event in events {
             match event {
                 LocalConsoleEvent::Connect {
@@ -2532,6 +2594,7 @@ impl ClientNativeImpl {
                     }
 
                     match name.as_str() {
+                        "menu.background_map" | "menu" => menu_background_changed = true,
                         "gl.vsync" => {
                             // update vsync val in backend
                             self.on_vsync_change();
@@ -2595,6 +2658,10 @@ impl ClientNativeImpl {
             for ev in events {
                 self.local_console.add_event(ev);
             }
+        }
+
+        if menu_background_changed {
+            self.on_menu_background_change();
         }
     }
 
@@ -2775,35 +2842,17 @@ impl FromNativeLoadingImpl<ClientNativeLoadingImpl> for GraphicsApp<ClientNative
 
         benchmark.bench("init of components");
 
-        let menu_map_path = format!(
-            "themes/{}",
-            loading.config_game.menu.background_map.as_str()
-        );
-        let menu_map = ClientMapLoading::new(
+        let menu_map_name = loading.config_game.menu.background_map.clone();
+        let menu_map = ClientNativeImpl::load_menu_map(
+            &menu_map_name,
             &sound,
             &graphics,
             &graphics_backend,
             &loading.time,
-            menu_map_path.as_ref(),
-            &"day".try_into().unwrap(),
-            None,
             &io,
             &thread_pool,
-            GameModification::Native,
-            true,
-            &loading.config_engine.dbg,
-            Default::default(),
-            RenderGameCreateOptions {
-                physics_group_name: "vanilla".try_into().unwrap(),
-                resource_http_download_url: None,
-                resource_download_server: None,
-                fonts: font_data.clone(),
-                sound_props: Default::default(),
-                render_mod: RenderModTy::Native,
-                required_resources: Default::default(),
-                client_local_infos: Default::default(),
-            },
-            Default::default(),
+            &loading.config_engine,
+            &font_data,
         );
         benchmark.bench("menu map");
 
@@ -3006,6 +3055,7 @@ impl FromNativeLoadingImpl<ClientNativeLoadingImpl> for GraphicsApp<ClientNative
             }),
 
             menu_map,
+            menu_map_name,
 
             cur_time,
             time: loading.time,

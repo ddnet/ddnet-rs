@@ -53,6 +53,7 @@ pub enum UiEvent {
     WindowChange,
     VsyncChanged,
     MsaaChanged,
+    MenuBackgroundChanged,
     VoteKickPlayer(PlayerVoteKey),
     VoteSpecPlayer(PlayerVoteKey),
     VoteMap(MapCategoryVoteKey),
