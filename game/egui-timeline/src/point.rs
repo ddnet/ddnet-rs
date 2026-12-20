@@ -57,15 +57,7 @@ impl<T, const CHANNELS: usize> From<AnimPoint<T, CHANNELS>> for PointCurve {
             AnimPointCurveType::Slow => PointCurve::Slow,
             AnimPointCurveType::Fast => PointCurve::Fast,
             AnimPointCurveType::Smooth => PointCurve::Smooth,
-            AnimPointCurveType::Bezier(bezier) => Self::Bezier({
-                let mut res = vec![];
-
-                for i in 0..CHANNELS {
-                    res.push(bezier.value[i]);
-                }
-
-                res
-            }),
+            AnimPointCurveType::Bezier(bezier) => Self::Bezier(bezier.value.into()),
         }
     }
 }

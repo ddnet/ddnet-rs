@@ -156,10 +156,10 @@ impl crate::traits::Microphone for MicrophoneManager {
 
                 helper_chunks.clear();
                 std::mem::swap(&mut pending_unprocessed_chunks, &mut helper_chunks);
-                let data_chunks = helper_chunks.chunks_exact(CHUNK_SIZE_RESAMPLER);
-                pending_unprocessed_chunks.extend(data_chunks.remainder());
+                let (data_chunks, remainder) = helper_chunks.as_chunks::<CHUNK_SIZE_RESAMPLER>();
+                pending_unprocessed_chunks.extend(remainder);
 
-                data_chunks.for_each(|data| {
+                data_chunks.iter().for_each(|data| {
                     helper_stream_out.clear();
 
                     let channels = [data];
@@ -174,12 +174,14 @@ impl crate::traits::Microphone for MicrophoneManager {
                     pending_nf_chunks.extend(&helper_stream_out[0..s1]);
                     std::mem::swap(&mut helper_nf_chunks, &mut pending_nf_chunks);
 
-                    let nf_chunks = helper_nf_chunks.chunks_exact(NF_CHUNK_SIZE);
-                    pending_nf_chunks.extend(nf_chunks.remainder());
+                    let (nf_chunks, remainder) = helper_nf_chunks.as_chunks::<NF_CHUNK_SIZE>();
+                    pending_nf_chunks.extend(remainder);
 
                     helper_write_chunks.resize_with(nf_chunks.len(), Default::default);
-                    nf_chunks.zip(helper_write_chunks.iter_mut()).for_each(
-                        |(nf_chunk, write_chunk)| {
+                    nf_chunks
+                        .iter()
+                        .zip(helper_write_chunks.iter_mut())
+                        .for_each(|(nf_chunk, write_chunk)| {
                             write_chunk.resize(NF_CHUNK_SIZE, 0.0);
                             noise_gate.process_frame(nf_chunk, write_chunk);
 
@@ -205,8 +207,7 @@ impl crate::traits::Microphone for MicrophoneManager {
                             }
 
                             sender_opus.send(helper_nf_out.clone()).unwrap();
-                        },
-                    );
+                        });
                 });
             }
         });

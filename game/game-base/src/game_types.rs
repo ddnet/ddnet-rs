@@ -3,7 +3,7 @@ use std::time::Duration;
 use game_interface::types::game::NonZeroGameTickType;
 
 pub fn time_until_tick(ticks_in_a_second: NonZeroGameTickType) -> Duration {
-    Duration::from_micros(1000000 / ticks_in_a_second.get())
+    Duration::from_micros(1000000 / ticks_in_a_second)
 }
 // half of tick time
 pub const TIME_UNTIL_INP: Duration = Duration::from_millis(1000 / 100);

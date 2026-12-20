@@ -1164,11 +1164,10 @@ impl CDatafileWrapper {
         *start_index = 0;
         *num = 0;
 
-        let real_type = item_type;
-        for i in 0..data_file.header.num_item_types as usize {
-            if data_file.info.item_types[i].item_type == real_type {
-                *start_index = data_file.info.item_types[i].start;
-                *num = data_file.info.item_types[i].num;
+        for item in &data_file.info.item_types[..data_file.header.num_item_types as usize] {
+            if item.item_type == item_type {
+                *start_index = item.start;
+                *num = item.num;
                 return;
             }
         }

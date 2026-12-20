@@ -100,11 +100,11 @@ pub fn render(ui: &mut egui::Ui, pipe: &mut UiRenderPipe<UserDataWithTab>, ui_st
             let mut min = quad.points[0];
             let mut max = quad.points[0];
 
-            for i in 0..4 {
-                min.x = quad.points[i].x.min(min.x);
-                min.y = quad.points[i].y.min(min.y);
-                max.x = quad.points[i].x.max(max.x);
-                max.y = quad.points[i].y.max(max.y);
+            for point in &quad.points[..4] {
+                min.x = point.x.min(min.x);
+                min.y = point.y.min(min.y);
+                max.x = point.x.max(max.x);
+                max.y = point.y.max(max.y);
             }
 
             quad.points[0] = min;

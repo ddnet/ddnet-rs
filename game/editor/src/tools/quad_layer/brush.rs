@@ -397,9 +397,9 @@ impl QuadBrush {
                                 && !latest_modifiers.shift
                             {
                                 // move other points too (because shift is not pressed to only move center)
-                                for i in 0..4 {
-                                    quad.points[i].x += diff_x;
-                                    quad.points[i].y += diff_y;
+                                for point in &mut quad.points[..4] {
+                                    point.x += diff_x;
+                                    point.y += diff_y;
                                 }
                             }
                         }

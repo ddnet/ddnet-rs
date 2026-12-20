@@ -3026,8 +3026,8 @@ impl Client {
                 base.vote_list_updated = true;
             }
             (_, SystemOrGame::Game(Game::SvVoteOptionListAdd(votes))) => {
-                for i in 0..votes.num_options.clamp(0, 15) as usize {
-                    add_vote(votes.description[i]);
+                for &description in &votes.description[..votes.num_options.clamp(0, 15) as usize] {
+                    add_vote(description);
                 }
                 base.vote_list_updated = true;
             }
