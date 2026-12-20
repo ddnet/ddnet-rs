@@ -564,9 +564,17 @@ impl FileSystem {
         file_path: &Path,
         data: Vec<u8>,
     ) -> std::io::Result<()> {
+        let file_path = fs.get_path(file_path);
         let host_path = std::path::absolute(&fs.host_path)?;
-        let tmp_file_path = host_path.join("tmp");
-        std::fs::create_dir_all(&tmp_file_path)?;
+        // virtual-fs only uses an atomic rename within the same directory.
+        let parent = file_path
+            .parent()
+            .filter(|dir| {
+                dir.components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            })
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        let tmp_file_path = host_path.join(parent);
         let file = tokio::task::spawn_blocking(move || {
             let mut file = tempfile::NamedTempFile::new_in(tmp_file_path)?;
             file.write_all(&data)?;
@@ -583,7 +591,6 @@ impl FileSystem {
             )
         })?;
 
-        let file_path = fs.get_path(file_path);
         fs.fs.rename(rel_path, &file_path).await?;
         Ok(())
     }

@@ -96,6 +96,23 @@ mod test {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn replacing_file_preserves_open_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = crate::filesys::ScopedDirFileSystem::new(dir.path()).unwrap();
+        let path = dir.path().join("test.map");
+        std::fs::write(&path, b"old").unwrap();
+        let reader = std::fs::File::open(&path).unwrap();
+
+        FileSystem::write_file_for_fs(&fs, "test.map".as_ref(), b"new".to_vec())
+            .await
+            .unwrap();
+
+        assert_eq!(std::io::read_to_string(reader).unwrap(), "old");
+        assert_eq!(std::fs::read(path).unwrap(), b"new");
+    }
+
     #[test]
     fn create_dir_write_file_file_exists() {
         let (fs, rt) = create_fs();
