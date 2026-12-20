@@ -492,8 +492,12 @@ impl VulkanAllocator {
 
             let mut found = false;
             let mut descriptor_pool_index = usize::MAX;
-            for i in pool_index_offset..descriptor_pools.pools.len() {
-                let pool = &descriptor_pools.pools[i];
+            for (i, pool) in descriptor_pools
+                .pools
+                .iter()
+                .enumerate()
+                .skip(pool_index_offset)
+            {
                 if pool.cur_size.load(std::sync::atomic::Ordering::SeqCst) + (cur_alloc_num as u64)
                     < pool.size
                 {

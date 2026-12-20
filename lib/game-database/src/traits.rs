@@ -48,7 +48,6 @@ pub trait DbInterface: Sync + Send {
 
     /// Prepare a new statement.
     /// Returns an unique identifier for that statement
-    #[must_use]
     async fn prepare_statement(
         &self,
         query_props: &QueryProperties,

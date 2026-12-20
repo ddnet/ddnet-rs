@@ -41,9 +41,9 @@ pub trait NetworkPluginConnection: Debug + Sync + Send + 'static {
     /// Returns `Ok(true)` if the connection should be allowed.
     ///
     /// Else it will be rejected silently.
-    #[must_use]
+    #[must_use = "check whether to accept the incoming connection"]
     async fn on_incoming(&self, remote_addr: &SocketAddr) -> bool;
-    #[must_use]
+    #[must_use = "handle the connection decision"]
     async fn on_connect(
         &self,
         id: &NetworkConnectionId,

@@ -1218,26 +1218,26 @@ impl ClientMapBuffered {
 
         // now the borders
         tiles_handled_count = tmp_border_tiles.len();
-        for i in 0..width {
-            visuals.border_top[i].add_index_buffer_offset_quad(tiles_handled_count as u32);
+        for tile in &mut visuals.border_top {
+            tile.add_index_buffer_offset_quad(tiles_handled_count as u32);
         }
         tmp_border_tiles.append(&mut tmp_border_top_tiles);
 
         tiles_handled_count = tmp_border_tiles.len();
-        for i in 0..width {
-            visuals.border_bottom[i].add_index_buffer_offset_quad(tiles_handled_count as u32);
+        for tile in &mut visuals.border_bottom {
+            tile.add_index_buffer_offset_quad(tiles_handled_count as u32);
         }
         tmp_border_tiles.append(&mut tmp_border_bottom_tiles);
 
         tiles_handled_count = tmp_border_tiles.len();
-        for i in 0..height {
-            visuals.border_left[i].add_index_buffer_offset_quad(tiles_handled_count as u32);
+        for tile in &mut visuals.border_left {
+            tile.add_index_buffer_offset_quad(tiles_handled_count as u32);
         }
         tmp_border_tiles.append(&mut tmp_border_left_tiles);
 
         tiles_handled_count = tmp_border_tiles.len();
-        for i in 0..height {
-            visuals.border_right[i].add_index_buffer_offset_quad(tiles_handled_count as u32);
+        for tile in &mut visuals.border_right {
+            tile.add_index_buffer_offset_quad(tiles_handled_count as u32);
         }
         tmp_border_tiles.append(&mut tmp_border_right_tiles);
 
@@ -1341,29 +1341,19 @@ impl ClientMapBuffered {
         tmp_quads_textured.resize(quads.len(), Default::default());
 
         quads.iter().enumerate().for_each(|(i, quad)| {
-            for j in 0..4 {
-                let mut quad_index = j;
-                if j == 2 {
-                    quad_index = 3;
-                } else if j == 3 {
-                    quad_index = 2;
-                }
-
+            for (vertex, quad_index) in tmp_quads_textured[i].vertices.iter_mut().zip([0, 1, 3, 2])
+            {
                 // ignore the conversion for the position coordinates
-                tmp_quads_textured[i].vertices[j].x = quad.points[quad_index].x.to_num::<f32>();
-                tmp_quads_textured[i].vertices[j].y = quad.points[quad_index].y.to_num::<f32>();
-                tmp_quads_textured[i].vertices[j].center_x = quad.points[4].x.to_num::<f32>();
-                tmp_quads_textured[i].vertices[j].center_y = quad.points[4].y.to_num::<f32>();
-                tmp_quads_textured[i].vertices[j].u = quad.tex_coords[quad_index].x.to_num::<f32>();
-                tmp_quads_textured[i].vertices[j].v = quad.tex_coords[quad_index].y.to_num::<f32>();
-                tmp_quads_textured[i].vertices[j].r =
-                    (quad.colors[quad_index].r().to_num::<f32>() * 255.0) as u8;
-                tmp_quads_textured[i].vertices[j].g =
-                    (quad.colors[quad_index].g().to_num::<f32>() * 255.0) as u8;
-                tmp_quads_textured[i].vertices[j].b =
-                    (quad.colors[quad_index].b().to_num::<f32>() * 255.0) as u8;
-                tmp_quads_textured[i].vertices[j].a =
-                    (quad.colors[quad_index].a().to_num::<f32>() * 255.0) as u8;
+                vertex.x = quad.points[quad_index].x.to_num::<f32>();
+                vertex.y = quad.points[quad_index].y.to_num::<f32>();
+                vertex.center_x = quad.points[4].x.to_num::<f32>();
+                vertex.center_y = quad.points[4].y.to_num::<f32>();
+                vertex.u = quad.tex_coords[quad_index].x.to_num::<f32>();
+                vertex.v = quad.tex_coords[quad_index].y.to_num::<f32>();
+                vertex.r = (quad.colors[quad_index].r().to_num::<f32>() * 255.0) as u8;
+                vertex.g = (quad.colors[quad_index].g().to_num::<f32>() * 255.0) as u8;
+                vertex.b = (quad.colors[quad_index].b().to_num::<f32>() * 255.0) as u8;
+                vertex.a = (quad.colors[quad_index].a().to_num::<f32>() * 255.0) as u8;
             }
         });
         tmp_quads_textured

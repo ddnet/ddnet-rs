@@ -165,12 +165,8 @@ pub fn is_png_image_valid(file: &[u8], options: PngValidatorOptions) -> anyhow::
         options.min_height.map(|h| h.get()).unwrap_or(1),
     );
     anyhow::ensure!(
-        options
-            .divisible_width
-            .is_none_or(|d| img.width % d.get() == 0)
-            && options
-                .divisible_height
-                .is_none_or(|d| img.height % d.get() == 0),
+        options.divisible_width.is_none_or(|d| img.width % d == 0)
+            && options.divisible_height.is_none_or(|d| img.height % d == 0),
         "width and height must be divisible by {} - {}",
         options.divisible_width.map(|w| w.get()).unwrap_or(1),
         options.divisible_height.map(|h| h.get()).unwrap_or(1),

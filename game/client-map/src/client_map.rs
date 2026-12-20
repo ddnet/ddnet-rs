@@ -119,7 +119,7 @@ impl ClientMapLoadingFile {
         let http = io.http.clone();
         let log_load = log.clone();
         let resource_download_server_thread = props.resource_download_server.clone();
-        Self {
+        let mut loading = Self {
             task: io.rt.spawn(async move {
                 log_load.log(format!(
                     "Ready map file from file system: {map_file_name:?}"
@@ -270,7 +270,12 @@ impl ClientMapLoadingFile {
             props,
             game_options,
             log,
+        };
+        // Replacing a menu background on the render thread must not join its read.
+        if as_menu_map {
+            loading.task = loading.task.cancelable();
         }
+        loading
     }
 }
 
@@ -331,7 +336,7 @@ impl ClientMapComponentLoading {
     ) -> Self {
         Self {
             ty: if as_menu_map {
-                ClientMapComponentLoadingType::Menu(ClientMapRender::new(RenderMapLoading::new(
+                let mut loading = RenderMapLoading::new(
                     thread_pool.clone(),
                     file,
                     props.resource_download_server,
@@ -341,7 +346,10 @@ impl ClientMapComponentLoading {
                     graphics,
                     config,
                     None,
-                )))
+                );
+                // A new selection can also supersede the map during resource loading.
+                loading.task = loading.task.cancelable();
+                ClientMapComponentLoadingType::Menu(ClientMapRender::new(loading))
             } else {
                 let fs = io.fs.clone();
                 let render_mod = props.render_mod.clone();

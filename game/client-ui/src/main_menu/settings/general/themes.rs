@@ -6,7 +6,7 @@ use ui_base::types::{UiRenderPipe, UiState};
 
 use client_ui_utils::render_texture_for_ui;
 
-use crate::main_menu::user_data::UserData;
+use crate::{events::UiEvent, main_menu::user_data::UserData};
 
 pub fn theme_list(ui: &mut egui::Ui, pipe: &mut UiRenderPipe<UserData>, ui_state: &mut UiState) {
     let entries = pipe.user_data.theme_container.entries_index();
@@ -55,7 +55,10 @@ pub fn theme_list(ui: &mut egui::Ui, pipe: &mut UiRenderPipe<UserData>, ui_state
         search_str,
         |_| {},
     );
-    if let Some(next_name) = next_name.take() {
+    if let Some(next_name) = next_name
+        && next_name != *setting
+    {
         *setting = next_name;
+        pipe.user_data.events.push(UiEvent::MenuBackgroundChanged);
     }
 }
