@@ -212,6 +212,14 @@ impl<'de> de::Deserialize<'de> for ReducedAsciiString {
     }
 }
 
+impl FromStr for ReducedAsciiString {
+    type Err = ReducedAsciiStringError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 impl TryFrom<&str> for ReducedAsciiString {
     type Error = ReducedAsciiStringError;
     fn try_from(value: &str) -> Result<Self, Self::Error> {

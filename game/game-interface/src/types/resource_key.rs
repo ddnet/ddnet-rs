@@ -82,6 +82,14 @@ impl<const MAX_LENGTH: usize> From<NetworkResourceKey<MAX_LENGTH>> for ResourceK
     }
 }
 
+impl FromStr for ResourceKey {
+    type Err = ReducedAsciiStringError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 impl TryFrom<&str> for ResourceKey {
     type Error = ReducedAsciiStringError;
     fn try_from(value: &str) -> Result<Self, Self::Error> {
@@ -130,6 +138,14 @@ impl<const MAX_LENGTH: usize> TryFrom<&ascii::AsciiStr> for NetworkResourceKey<M
     type Error = NetworkAsciiStringError;
     fn try_from(value: &ascii::AsciiStr) -> Result<Self, Self::Error> {
         Self::new(value.as_str())
+    }
+}
+
+impl<const MAX_LENGTH: usize> FromStr for NetworkResourceKey<MAX_LENGTH> {
+    type Err = NetworkAsciiStringError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
     }
 }
 
