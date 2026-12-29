@@ -199,6 +199,50 @@ pub struct GameData {
 }
 
 impl GameData {
+    /// Return the tick to replay to before the next input is assigned.
+    pub(super) fn update_prediction_clock(
+        &mut self,
+        snapshot_tick: GameTickType,
+        snapshot_time: Duration,
+        predicted_tick: GameTickType,
+        frame_start: Duration,
+        tick_time: Duration,
+        refresh_rate: u64,
+    ) -> GameTickType {
+        let first = self.handled_snap_id.is_none();
+        if first {
+            // Waiting for a snapshot is not a frame. Until we have measured a
+            // gameplay frame, allow one frame at the configured cap (0 = uncapped).
+            self.last_frame_time = frame_start;
+            if let Some(nanos) = 1_000_000_000u64.checked_div(refresh_rate) {
+                self.prediction_timer
+                    .add_frametime(Duration::from_nanos(nanos).min(tick_time), frame_start);
+            }
+        }
+
+        let target = self.prediction_timer.pred_max_smoothing(tick_time);
+        if !first && snapshot_tick <= predicted_tick {
+            let ticks_ahead = predicted_tick - snapshot_tick;
+            let time_diff = ticks_ahead as f64 * tick_time.as_secs_f64()
+                + snapshot_time.as_secs_f64()
+                - self.last_game_tick.as_secs_f64()
+                - target.as_secs_f64();
+            self.prediction_timer.add_snap(time_diff, snapshot_time);
+            return predicted_tick;
+        }
+
+        // On startup or when a snapshot overtakes prediction, anchor directly
+        // to its receive time. Keep fractional progress for interpolation.
+        self.prediction_timer.reset_snap_timing(snapshot_time);
+        let origin = snapshot_time.saturating_sub(target);
+        let elapsed = frame_start.saturating_sub(origin);
+        // Match the replay limit in advance_game_state, even after a long stall.
+        let ticks = elapsed.min(Duration::from_secs(3)).as_nanos() / tick_time.as_nanos();
+        let remainder = Duration::from_nanos((elapsed.as_nanos() % tick_time.as_nanos()) as u64);
+        self.last_game_tick = origin.max(frame_start - remainder);
+        snapshot_tick + ticks as GameTickType
+    }
+
     pub fn new(
         cur_time: Duration,
         prediction_timer: PredictionTimer,
@@ -599,32 +643,34 @@ impl GameData {
     ) {
         let mut handle_character =
             |local_player_id: &CharacterId, local_player: &mut ClientPlayer, is_dummy: bool| {
+                // A 20 ms throttle would wait two frames at 60 FPS. Legacy servers
+                // require exactly one input per intended tick, even if input changes.
+                if force_send_input_per_tick
+                    && local_player.sent_input_time.is_some()
+                    && tick_of_inp <= local_player.sent_inp_tick
+                {
+                    return;
+                }
                 let should_send_rates = local_player
                     .sent_input_time
                     .is_none_or(|time| cur_time - time >= time_per_tick);
                 let consumable_input_changed =
                     local_player.sent_input.inp.consumable != local_player.input.inp.consumable;
-                let mut send_by_input_change = (consumable_input_changed
-                    && (!local_player
-                        .input
-                        .inp
-                        .consumable
-                        .only_weapon_diff_changed(&local_player.sent_input.inp.consumable)
-                        || should_send_rates))
-                    || local_player.sent_input.inp.state != local_player.input.inp.state
-                    || (local_player.sent_input.inp.cursor != local_player.input.inp.cursor
-                        && should_send_rates);
-                send_by_input_change = if force_send_input_per_tick {
-                    should_send_rates
-                } else {
-                    send_by_input_change
-                };
+                let send_new_input =
+                    force_send_input_per_tick
+                        || (consumable_input_changed
+                            && (!local_player.input.inp.consumable.only_weapon_diff_changed(
+                                &local_player.sent_input.inp.consumable,
+                            ) || should_send_rates))
+                        || local_player.sent_input.inp.state != local_player.input.inp.state
+                        || (local_player.sent_input.inp.cursor != local_player.input.inp.cursor
+                            && should_send_rates);
                 let should_send_old_input =
                     tick_of_inp.saturating_sub(local_player.sent_inp_tick) < ticks_to_send;
-                if send_by_input_change || (should_send_old_input && should_send_rates) {
+                if send_new_input || (should_send_old_input && should_send_rates) {
                     local_player.sent_input_time = Some(cur_time);
 
-                    if send_by_input_change {
+                    if send_new_input {
                         local_player.sent_inp_tick = tick_of_inp;
                     }
 
@@ -770,5 +816,164 @@ impl GameData {
     /// Whether the connection to the server is most likely dead
     pub fn is_likely_distconnected(&self, now: Duration) -> bool {
         now.saturating_sub(self.last_keep_alive_id_and_time.1) > Duration::from_secs(4)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use game_interface::types::id_gen::IdGenerator;
+
+    const TICK: Duration = Duration::from_millis(20);
+
+    fn game_data(ping: Duration) -> GameData {
+        let start = Duration::from_secs(1);
+        GameData::new(
+            start,
+            PredictionTimer::new(ping, start),
+            LocalPlayerGameData {
+                local_players: LocalPlayers::default(),
+                expected_local_players: Default::default(),
+                local_player_id_counter: 0,
+                active_local_player_id: 0,
+            },
+        )
+    }
+
+    #[test]
+    fn first_input_accounts_for_rtt_and_queued_snapshot() {
+        let ms = Duration::from_millis;
+        let mut data = game_data(ms(170));
+        let received = ms(1369);
+        let frame = ms(1382);
+        let tick = data.update_prediction_clock(100, received, 0, frame, TICK, 144);
+        assert_eq!(tick, 109);
+        let target = ms(171) + Duration::from_nanos(1_000_000_000 / 144);
+        assert_eq!(data.last_game_tick, received - target + TICK * 9);
+
+        // Run the first frame and the next snapshot. The 382 ms wait must
+        // never enter the timer's rolling maximum.
+        data.prediction_timer
+            .add_frametime(frame - data.last_frame_time, frame);
+        data.handled_snap_id = Some(0);
+        data.prediction_timer.add_frametime(ms(7), frame + ms(7));
+        data.last_game_tick += TICK * 2;
+        let next =
+            data.update_prediction_clock(102, received + ms(40), 111, frame + ms(40), TICK, 144);
+        assert_eq!(next, 111);
+        assert_eq!(data.prediction_timer.max_frametime(), ms(7));
+        assert_eq!(data.last_frame_time, frame);
+    }
+
+    #[test]
+    fn low_frame_rate_allows_time_to_send_the_first_input() {
+        let mut data = game_data(Duration::from_millis(13));
+        let now = Duration::from_secs(2);
+        assert_eq!(data.update_prediction_clock(0, now, 0, now, TICK, 60), 1);
+    }
+
+    #[test]
+    fn overtaking_snapshot_discards_the_old_clock_correction() {
+        let ms = Duration::from_millis;
+        let mut data = game_data(ms(30));
+        data.handled_snap_id = Some(1);
+        data.prediction_timer.add_frametime(ms(7), ms(1500));
+        data.prediction_timer.add_snap(-0.175, ms(1600));
+        assert!(data.prediction_timer.smooth_adjustment_time < 0.0);
+
+        let tick = data.update_prediction_clock(101, ms(2000), 100, ms(2005), TICK, 144);
+        assert_eq!(tick, 103);
+        assert_eq!(data.last_game_tick, ms(2002));
+        assert_eq!(data.prediction_timer.smooth_adjustment_time(), 0.0);
+        assert_eq!(data.prediction_timer.ping_max(), ms(30));
+        assert_eq!(data.prediction_timer.max_frametime(), ms(7));
+    }
+
+    #[test]
+    fn uncapped_start_and_resync_keep_the_fractional_tick() {
+        let ms = Duration::from_millis;
+        let mut data = game_data(ms(0));
+        assert_eq!(
+            data.update_prediction_clock(0, ms(2000), 0, ms(2000), TICK, 0),
+            0
+        );
+        assert_eq!(data.last_game_tick, ms(1999));
+
+        data.handled_snap_id = Some(0);
+        assert_eq!(
+            data.update_prediction_clock(1, ms(2020), 0, ms(7022), TICK, 0),
+            151
+        );
+        assert_eq!(data.last_game_tick, ms(7019));
+        assert_eq!(data.prediction_timer.smooth_adjustment_time, 0.0);
+    }
+
+    fn game_with_player() -> (GameData, PlayerId) {
+        let mut data = game_data(Duration::ZERO);
+        let player_id = IdGenerator::default().next_id();
+        data.local
+            .local_players
+            .insert(player_id, ClientPlayer::default());
+        data.local.expected_local_players.insert(
+            0,
+            ClientConnectedPlayer::Connected {
+                player_id,
+                is_dummy: false,
+                owns_dummies: true,
+            },
+        );
+        (data, player_id)
+    }
+
+    #[test]
+    fn native_input_changes_can_be_sent_in_the_same_tick() {
+        let (mut data, id) = game_with_player();
+        let pool = Pool::with_capacity(1);
+        let mut inputs = FxLinkedHashMap::default();
+        for dir in [1, -1] {
+            inputs.clear();
+            let player = data.local.local_players.get_mut(&id).unwrap();
+            player.input.inp.state.dir.set(dir);
+            data.get_and_update_latest_input(Duration::ZERO, TICK, 3, 1, &mut inputs, &pool, false);
+            assert!(inputs.contains_key(&id));
+        }
+    }
+
+    #[test]
+    fn forced_inputs_are_sent_once_per_intended_tick() {
+        let (mut data, player_id) = game_with_player();
+        let pool = Pool::with_capacity(1);
+        let mut inputs = FxLinkedHashMap::default();
+        for (elapsed, tick, send) in [
+            (0, 1, true),
+            (17, 1, false),
+            (33, 2, true),
+            (50, 3, true),
+            (71, 3, false),
+            (84, 5, true),
+        ] {
+            inputs.clear();
+            if elapsed == 17 {
+                let player = data.local.local_players.get_mut(&player_id).unwrap();
+                player.input.inp.state.dir.set(1);
+            }
+            data.get_and_update_latest_input(
+                Duration::from_millis(elapsed),
+                TICK,
+                3,
+                tick,
+                &mut inputs,
+                &pool,
+                true,
+            );
+            assert_eq!(
+                inputs.contains_key(&player_id),
+                send,
+                "tick {tick} at {elapsed}ms"
+            );
+            if send {
+                assert_eq!(inputs[&player_id].last().unwrap().for_monotonic_tick, tick);
+            }
+        }
     }
 }

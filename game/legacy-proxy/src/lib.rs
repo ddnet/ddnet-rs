@@ -98,7 +98,7 @@ use libtw2_gamenet_ddnet::{
         PROJECTILEFLAG_NORMALIZE_VEL, obj_size,
     },
 };
-use libtw2_net::net::PeerId;
+use libtw2_net::net::Chunk;
 use libtw2_packer::{IntUnpacker, Unpacker};
 use log::{Level, debug, log_enabled, warn};
 use map::{file::MapFileReader, map::Map};
@@ -337,11 +337,37 @@ struct ClientBase {
     last_ping: Option<Duration>,
     last_ping_uuid: u128,
     last_pings: BTreeMap<u128, Duration>,
-    last_pong: Option<Duration>,
+    timing: ConnectionTiming,
 
     // helpers
     input_deser: Pool<Vec<u8>>,
     player_snap_pool: Pool<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct ConnectionTiming {
+    local_connected_at: Duration,
+    info_sent_at: Option<Duration>,
+    rtt: Option<Duration>,
+}
+
+impl ConnectionTiming {
+    fn on_map_info(&mut self, now: Duration) {
+        // The first map response completes one round trip. Ignore retries and
+        // subsequent map changes. PongEx takes over once the game starts.
+        if let Some(sent) = self.info_sent_at.take() {
+            self.rtt = now
+                .checked_sub(sent)
+                .filter(|rtt| *rtt < Duration::from_secs(1));
+        }
+    }
+
+    fn server_info_overhead(&self, now: Duration) -> Duration {
+        // The client subtracts this overhead from its connection time. Leave
+        // the remote round trip in the estimate, excluding download and conversion.
+        now.saturating_sub(self.local_connected_at)
+            .saturating_sub(self.rtt.unwrap_or_default())
+    }
 }
 
 impl ClientBase {
@@ -403,7 +429,6 @@ struct Client {
 
     last_snapshot: Snapshot,
 
-    start_time: Duration,
     retry_full_server_at: Option<Duration>,
     retry_full_server_task: Option<IoRuntimeTask<bool>>,
 }
@@ -521,7 +546,6 @@ impl Client {
         addr: SocketAddr,
         log: ConnectingLog,
     ) -> anyhow::Result<LegacyProxy> {
-        let proxy_start = time.now();
         let fs = io.fs.clone();
 
         log.log("Preparing proxy socket");
@@ -612,7 +636,7 @@ impl Client {
                             libtw2_net::net::ChunkOrEvent::Chunk(libtw2_net::net::Chunk {
                                 data,
                                 pid,
-                                ..
+                                vital,
                             }) => {
                                 let msg = match msg::decode(
                                     &mut WarnPkt(pid, data),
@@ -625,6 +649,11 @@ impl Client {
                                     }
                                 };
 
+                                if let SystemOrGame::System(ref msg) = msg
+                                    && conless.answer_query(msg, vital)
+                                {
+                                    return;
+                                }
                                 if matches!(msg, SystemOrGame::System(System::MapChange(_))) {
                                     is_map_ready = true;
                                 } else if matches!(msg, SystemOrGame::System(System::Reconnect(_)))
@@ -819,7 +848,7 @@ impl Client {
                         last_ping: None,
                         last_ping_uuid: Default::default(),
                         last_pings: Default::default(),
-                        last_pong: None,
+                        timing: ConnectionTiming::default(),
                     },
 
                     con_id: None,
@@ -850,7 +879,6 @@ impl Client {
 
                     log,
 
-                    start_time: proxy_start,
                     retry_full_server_at: None,
                     retry_full_server_task: None,
                 };
@@ -1758,35 +1786,17 @@ impl Client {
                                 )
                             }),
                         };
-                        let mut inp = None;
-
+                        // Both the legacy server and client advance reckoning cores
+                        // with Tick(false). Locally sent input may still be in flight.
+                        let inp = CharacterInput::default();
                         if char_tick <= 0 {
                             char_tick = tick;
                         }
                         while char_tick < tick {
-                            inp = (char_id == player_id)
-                                .then(|| {
-                                    player
-                                        .latest_inputs
-                                        .get(&char_tick)
-                                        .map(|(inp, _)| inp)
-                                        .copied()
-                                })
-                                .flatten()
-                                .or(inp);
-                            let use_inp = inp.is_some()
-                                && !reusable_core.debuffs.contains_key(&CharacterDebuff::Freeze)
-                                && !reusable_core
-                                    .debuffs
-                                    .contains_key(&CharacterDebuff::DeepFrozen)
-                                && !reusable_core
-                                    .debuffs
-                                    .contains_key(&CharacterDebuff::LiveFrozen);
-                            let inp = inp.unwrap_or_default();
                             core.physics_tick(
                                 &mut fake_pos,
                                 &mut fake_hook,
-                                use_inp,
+                                false,
                                 true,
                                 &mut CorePipe {
                                     characters: &mut fake_characters,
@@ -2755,8 +2765,7 @@ impl Client {
         con_id: NetworkConnectionId,
         base: &mut ClientBase,
         log: &ConnectingLog,
-        pid: PeerId,
-        data: &[u8],
+        Chunk { pid, vital, data }: Chunk<'_>,
         collision: &mut Option<Box<Collision>>,
         connect_addr: &SocketAddr,
         snapshot: &mut Snapshot,
@@ -2775,6 +2784,12 @@ impl Client {
                 return;
             }
         };
+        // Each connection must answer its own queries, including dummies.
+        if let SystemOrGame::System(ref msg) = msg
+            && socket.answer_query(msg, vital)
+        {
+            return;
+        }
         let mut processed = true;
         let state = &mut player.state;
         const MAP_BASE_PATH: &str = "downloaded/legacy/maps/";
@@ -2792,6 +2807,15 @@ impl Client {
         let is_chat_msg = matches!(&msg, SystemOrGame::Game(Game::SvChat(_)));
         if !is_con_msg && !is_snap_msg && !is_chat_msg && !is_main_connection {
             return;
+        }
+
+        if is_main_connection
+            && matches!(
+                msg,
+                SystemOrGame::System(System::MapDetails(_) | System::MapChange(_))
+            )
+        {
+            base.timing.on_map_info(time.now());
         }
 
         let mut add_vote = |vote_description: &[u8]| {
@@ -2835,7 +2859,7 @@ impl Client {
             (_, SystemOrGame::System(System::PongEx(pong_ex))) => {
                 if let Some(last_time) = base.last_pings.remove(&Self::sys_msg_to_ping_id(pong_ex))
                 {
-                    base.last_pong = Some(time.now().saturating_sub(last_time));
+                    base.timing.rtt = Some(time.now().saturating_sub(last_time));
                 }
             }
             (_, SystemOrGame::System(System::MapDetails(info))) => {
@@ -3727,8 +3751,8 @@ impl Client {
                             time.now().saturating_sub(inp.logic_overhead).as_millis()
                         );
                         // For now use ping pong for time calculations
-                        if let Some(pong_time) = base.last_pong {
-                            inp.logic_overhead = inp.logic_overhead.saturating_add(pong_time);
+                        if let Some(rtt) = base.timing.rtt {
+                            inp.logic_overhead = inp.logic_overhead.saturating_add(rtt);
                         } else {
                             inp.logic_overhead = time.now();
                         }
@@ -4085,6 +4109,7 @@ impl Client {
                     GameEvents::NetworkEvent(ev) => match ev {
                         NetworkEvent::Connected { .. } => {
                             self.log.log("Local client connected to proxy.");
+                            self.base.timing.local_connected_at = timestamp;
                             self.con_id = Some(con_id);
                             if self.base.server_info.requires_password() {
                                 self.server_network.send_unordered_to(
@@ -4892,8 +4917,7 @@ impl Client {
                         con_id,
                         base,
                         &self.log,
-                        c.pid,
-                        c.data,
+                        c,
                         collisions,
                         &self.connect_addr,
                         &mut self.last_snapshot,
@@ -4919,6 +4943,9 @@ impl Client {
                     }
                     Ready(_) => {
                         self.log.log("Proxy client ready, sending info.");
+                        if is_main_connection {
+                            base.timing.info_sent_at = Some(self.time.now());
+                        }
                         socket.sends(System::Info(system::Info {
                             version: VERSION.as_bytes(),
                             password: Some(base.join_password.as_bytes()),
@@ -5101,9 +5128,10 @@ impl Client {
                                 self.server_network.send_unordered_to(
                                     &ServerToClientMessage::ServerInfo {
                                         info: server_info,
-                                        // the proxy is not really good at estimating the first ping
-                                        // so give it the whole startup time as overhead instead
-                                        overhead: self.time.now().saturating_sub(self.start_time),
+                                        overhead: self
+                                            .base
+                                            .timing
+                                            .server_info_overhead(self.time.now()),
                                     },
                                     &con_id,
                                 );
@@ -5323,7 +5351,35 @@ pub fn proxy_run(
 mod test {
     use libtw2_gamenet_ddnet::msg::system;
 
-    use crate::Client;
+    use std::time::Duration;
+
+    use crate::{Client, ConnectionTiming};
+
+    #[test]
+    fn initial_rtt_excludes_proxy_setup_and_map_loading() {
+        let ms = Duration::from_millis;
+        let mut timing = ConnectionTiming {
+            local_connected_at: ms(500),
+            info_sent_at: Some(ms(700)),
+            ..Default::default()
+        };
+        timing.on_map_info(ms(870));
+        timing.on_map_info(ms(880));
+        assert_eq!(timing.rtt, Some(ms(170)));
+        let sent = ms(4500);
+        let adjusted = sent - timing.server_info_overhead(sent);
+        assert_eq!(adjusted - timing.local_connected_at, ms(170));
+    }
+
+    #[test]
+    fn delayed_map_response_is_not_a_ping_sample() {
+        let mut timing = ConnectionTiming {
+            info_sent_at: Some(Duration::from_secs(1)),
+            ..Default::default()
+        };
+        timing.on_map_info(Duration::from_secs(4));
+        assert_eq!(timing.rtt, None);
+    }
 
     #[test]
     fn uuid_convert() {

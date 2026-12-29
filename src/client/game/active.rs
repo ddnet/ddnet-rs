@@ -361,8 +361,19 @@ impl ActiveGame {
                     self.game_data.last_snaps.pop_first();
                 }
 
-                let mut prev_tick = game.predicted_game_monotonic_tick;
                 if self.game_data.handled_snap_id.is_none_or(|id| id < snap_id) {
+                    // Subtract the time the server spent preparing the snapshot.
+                    let snapshot_time = timestamp.saturating_sub(overhead_time);
+                    let predicted_tick = self.game_data.update_prediction_clock(
+                        monotonic_tick,
+                        snapshot_time,
+                        game.predicted_game_monotonic_tick,
+                        pipe.frame_start,
+                        tick_time,
+                        pipe.config_game.cl.refresh_rate,
+                    );
+                    game.predicted_game_monotonic_tick = predicted_tick;
+
                     // Reset cur state snap for future tick
                     self.game_data.cur_state_snap = None;
 
@@ -383,111 +394,84 @@ impl ActiveGame {
                     }
                     self.game_data.snap_acks.push(MsgClSnapshotAck { snap_id });
 
-                    let predicted_game_monotonic_tick = monotonic_tick.max(prev_tick);
-
-                    // if the incoming snapshot is older than the prediction tick, then we can use it directly
+                    // If the snapshot is exactly at the prediction tick, use the older
+                    // snapshot for interpolation and load the new state directly afterwards.
                     let snapshot =
-                        if monotonic_tick < prev_tick || self.game_data.last_snap.is_none() {
-                            self.game_data.last_snap = Some((snapshot, monotonic_tick));
-                            None
-                        } else if monotonic_tick == prev_tick {
+                        if monotonic_tick == predicted_tick && self.game_data.last_snap.is_some() {
                             Some(snapshot)
                         } else {
+                            self.game_data.last_snap = Some((snapshot, monotonic_tick));
                             None
                         };
 
                     fn advance_game_state(
-                        prev_tick: &mut GameTickType,
-                        monotonic_tick: GameTickType,
+                        from_tick: GameTickType,
+                        to_tick: GameTickType,
                         game_data: &mut GameData,
                         game: &mut GameStateWasmManager,
                         ticks_per_second: NonZeroGameTickType,
                         config_game: &ConfigGame,
                         shared_info: &Arc<LocalServerInfo>,
-                        timestamp: &Duration,
-                        tick_time: Duration,
-                        overhead_time: Option<Duration>,
                     ) {
-                        match (*prev_tick).cmp(&monotonic_tick) {
-                            std::cmp::Ordering::Greater => {
-                                let max_tick = *prev_tick;
-                                // the clamp ensures that the game at most predicts 3 seconds back, to prevent major fps drops
-                                let min_tick = monotonic_tick.clamp(
-                                    prev_tick.saturating_sub(game.game_tick_speed().get() * 3),
-                                    *prev_tick,
-                                );
-                                (min_tick..max_tick).for_each(|new_tick| {
-                                    // apply the player input if the tick had any
-                                    let prev_tick_of_inp = new_tick;
-                                    let tick_of_inp = new_tick + 1;
-                                    if let (Some(inp), prev_inp) = (
-                                        game_data.input_per_tick.get(&tick_of_inp).or_else(|| {
-                                            game_data.input_per_tick.iter().rev().find_map(
-                                                |(&tick, inp)| (tick <= tick_of_inp).then_some(inp),
-                                            )
-                                        }),
-                                        game_data.input_per_tick.get(&prev_tick_of_inp),
-                                    ) {
-                                        let mut inps = game_data.player_inputs_state_pool.new();
-                                        inp.iter().for_each(|(player_id, player_inp)| {
-                                            let mut prev_player_inp = prev_inp
-                                                .or(Some(inp))
-                                                .and_then(|inps| inps.get(player_id).cloned())
-                                                .unwrap_or_default();
+                        // Bound the replay cost after a long interruption.
+                        let min_tick =
+                            from_tick.max(to_tick.saturating_sub(ticks_per_second.get() * 3));
+                        for new_tick in min_tick..to_tick {
+                            // apply the player input if the tick had any
+                            let prev_tick_of_inp = new_tick;
+                            let tick_of_inp = new_tick + 1;
+                            if let (Some(inp), prev_inp) = (
+                                game_data.input_per_tick.get(&tick_of_inp).or_else(|| {
+                                    game_data.input_per_tick.iter().rev().find_map(
+                                        |(&tick, inp)| (tick <= tick_of_inp).then_some(inp),
+                                    )
+                                }),
+                                game_data.input_per_tick.get(&prev_tick_of_inp),
+                            ) {
+                                let mut inps = game_data.player_inputs_state_pool.new();
+                                inp.iter().for_each(|(player_id, player_inp)| {
+                                    let mut prev_player_inp = prev_inp
+                                        .or(Some(inp))
+                                        .and_then(|inps| inps.get(player_id).cloned())
+                                        .unwrap_or_default();
 
-                                            if let Some(diff) = prev_player_inp.try_overwrite(
-                                                &player_inp.inp,
-                                                player_inp.version(),
-                                                true,
-                                            ) {
-                                                inps.insert(
-                                                    *player_id,
-                                                    CharacterInputInfo {
-                                                        inp: player_inp.inp,
-                                                        diff,
-                                                    },
-                                                );
-                                            }
-                                        });
-                                        game.set_player_inputs(inps);
+                                    if let Some(diff) = prev_player_inp.try_overwrite(
+                                        &player_inp.inp,
+                                        player_inp.version(),
+                                        true,
+                                    ) {
+                                        inps.insert(
+                                            *player_id,
+                                            CharacterInputInfo {
+                                                inp: player_inp.inp,
+                                                diff,
+                                            },
+                                        );
                                     }
-                                    game.tick(Default::default());
-                                    Server::dbg_game(
-                                        &config_game.dbg,
-                                        &game_data.last_game_tick,
-                                        game,
-                                        game_data
-                                            .input_per_tick
-                                            .get(&tick_of_inp)
-                                            .map(|inps| inps.values().map(|inp| &inp.inp)),
-                                        new_tick + 1,
-                                        ticks_per_second.get(),
-                                        shared_info,
-                                        "client-pred",
-                                    );
-                                    // Game events from prediction code is not interesting
-                                    game.clear_events();
                                 });
+                                game.set_player_inputs(inps);
                             }
-                            std::cmp::Ordering::Less => {
-                                if let Some(overhead_time) = overhead_time {
-                                    game_data.last_game_tick = timestamp
-                                        .saturating_sub(
-                                            game_data
-                                                .prediction_timer
-                                                .pred_max_smoothing(tick_time),
-                                        )
-                                        .saturating_sub(overhead_time);
-                                    *prev_tick = monotonic_tick;
-                                }
-                            }
-                            std::cmp::Ordering::Equal => {
-                                // ignore
-                            }
+                            game.tick(Default::default());
+                            Server::dbg_game(
+                                &config_game.dbg,
+                                &game_data.last_game_tick,
+                                game,
+                                game_data
+                                    .input_per_tick
+                                    .get(&tick_of_inp)
+                                    .map(|inps| inps.values().map(|inp| &inp.inp)),
+                                new_tick + 1,
+                                ticks_per_second.get(),
+                                shared_info,
+                                "client-pred",
+                            );
+                            // Game events from prediction code is not interesting
+                            game.clear_events();
                         }
                     }
 
-                    // advance the previous state to to just before the prediction tick
+                    // Prepare the state just before the prediction tick for interpolation.
+                    let previous_tick = predicted_tick.saturating_sub(1);
                     if let Some((prev_snapshot, prev_state_tick)) = &self.game_data.last_snap {
                         let local_players = game.build_from_snapshot(prev_snapshot);
                         // set local players
@@ -502,16 +486,13 @@ impl ActiveGame {
                         );
                         let prev_state_tick = *prev_state_tick;
                         advance_game_state(
-                            &mut predicted_game_monotonic_tick.saturating_sub(1),
                             prev_state_tick,
+                            previous_tick,
                             &mut self.game_data,
                             game,
                             ticks_per_second,
                             pipe.config_game,
                             pipe.shared_info,
-                            timestamp,
-                            tick_time,
-                            None,
                         );
 
                         let prev_state_snap = game.snapshot_for(SnapshotClientInfo::Everything);
@@ -534,22 +515,17 @@ impl ActiveGame {
                         self.game_data.last_snap = Some((snapshot, monotonic_tick));
                         monotonic_tick
                     } else {
-                        predicted_game_monotonic_tick.saturating_sub(1)
+                        previous_tick.max(monotonic_tick)
                     };
 
-                    game.predicted_game_monotonic_tick = predicted_game_monotonic_tick;
-
                     advance_game_state(
-                        &mut prev_tick,
                         advance_from_monotonic_tick,
+                        predicted_tick,
                         &mut self.game_data,
                         game,
                         ticks_per_second,
                         pipe.config_game,
                         pipe.shared_info,
-                        timestamp,
-                        tick_time,
-                        Some(overhead_time),
                     );
 
                     // Game events from prediction code is not interesting
@@ -570,28 +546,6 @@ impl ActiveGame {
                     // update cached character infos
                     self.game_data.cached_character_infos = game.collect_characters_info();
                 }
-                let prediction_timer = &mut self.game_data.prediction_timer;
-                let predict_max = prediction_timer.pred_max_smoothing(tick_time);
-                let ticks_in_pred = (predict_max.as_nanos() / tick_time.as_nanos()) as u64;
-                let time_in_pred =
-                    Duration::from_nanos((predict_max.as_nanos() % tick_time.as_nanos()) as u64);
-
-                // we remove the overhead of the server here,
-                // the reason is simple: if the server required 10ms for 63 players snapshots
-                // the 64th player's client would "think" it runs 10ms behind and speeds up
-                // computation, but the inputs are handled much earlier on the server then.
-                let timestamp = timestamp.saturating_sub(overhead_time);
-                let time_diff =
-                    timestamp.as_secs_f64() - self.game_data.last_game_tick.as_secs_f64();
-                let pred_tick = prev_tick;
-
-                let tick_diff =
-                    (pred_tick as i128 - monotonic_tick as i128) as f64 - ticks_in_pred as f64;
-                let time_diff = time_diff - time_in_pred.as_secs_f64();
-
-                let time_diff = tick_diff * tick_time.as_secs_f64() + time_diff;
-
-                prediction_timer.add_snap(time_diff, timestamp);
             }
             ServerToClientMessage::Events {
                 events,

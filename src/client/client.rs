@@ -3306,7 +3306,7 @@ impl AppWithGraphics for ClientNativeImpl {
                 config_game: &mut self.config.game,
                 shared_info: &self.shared_info,
                 ui: &mut self.ui_manager.ui.ui_state,
-                time,
+                frame_start: self.cur_time,
                 string_pool: &mut self.string_pool,
                 console_entries: &self.local_console.entries,
 

@@ -11,7 +11,7 @@ use game_interface::types::{
 use game_server::client::ServerClientPlayer;
 use hexdump::hexdump_iter;
 use libtw2_gamenet_ddnet::{
-    msg::{Connless, Game, System},
+    msg::{Connless, Game, System, game, system},
     snap_obj,
 };
 use libtw2_net::{Net, net::Chunk, net::ChunkOrEvent, net::PeerId};
@@ -20,6 +20,84 @@ use libtw2_snapshot::Manager;
 use log::{Level, debug, log, log_enabled};
 
 use crate::{ServerInfo, socket::Socket};
+
+// The libtw2 decoder exposes the UUID constants but not the extension names
+// required for NETMSG_ITIS. These are the names from its DDNet protocol spec.
+fn extension_name(uuid: uuid::Uuid) -> Option<&'static [u8]> {
+    Some(match uuid {
+        system::WHAT_IS => b"what-is@ddnet.tw",
+        system::IT_IS => b"it-is@ddnet.tw",
+        system::I_DONT_KNOW => b"i-dont-know@ddnet.tw",
+        system::RCON_TYPE => b"rcon-type@ddnet.tw",
+        system::MAP_DETAILS => b"map-details@ddnet.tw",
+        system::CAPABILITIES => b"capabilities@ddnet.tw",
+        system::CLIENT_VERSION => b"clientver@ddnet.tw",
+        system::PING_EX => b"ping@ddnet.tw",
+        system::PONG_EX => b"pong@ddnet.tw",
+        system::CHECKSUM_REQUEST => b"checksum-request@ddnet.tw",
+        system::CHECKSUM_RESPONSE => b"checksum-response@ddnet.tw",
+        system::CHECKSUM_ERROR => b"checksum-error@ddnet.tw",
+        system::REDIRECT => b"redirect@ddnet.org",
+        system::RCON_CMD_GROUP_START => b"rcon-cmd-group-start@ddnet.org",
+        system::RCON_CMD_GROUP_END => b"rcon-cmd-group-end@ddnet.org",
+        system::MAP_RELOAD => b"map-reload@ddnet.org",
+        system::RECONNECT => b"reconnect@ddnet.org",
+        system::MAPLIST_ADD => b"sv-maplist-add@ddnet.org",
+        system::MAPLIST_GROUP_START => b"sv-maplist-group-start@ddnet.org",
+        system::MAPLIST_GROUP_END => b"sv-maplist-group-end@ddnet.org",
+        game::SV_MY_OWN_MESSAGE => b"my-own-message@heinrich5991.de",
+        game::CL_SHOW_DISTANCE => b"show-distance@netmsg.ddnet.tw",
+        game::CL_SHOW_OTHERS => b"showothers@netmsg.ddnet.tw",
+        game::CL_CAMERA_INFO => b"camera-info@netmsg.ddnet.org",
+        game::SV_TEAMS_STATE => b"teamsstate@netmsg.ddnet.tw",
+        game::SV_DDRACE_TIME => b"ddrace-time@netmsg.ddnet.tw",
+        game::SV_RECORD => b"record@netmsg.ddnet.tw",
+        game::SV_KILL_MSG_TEAM => b"killmsgteam@netmsg.ddnet.tw",
+        game::SV_YOUR_VOTE => b"yourvote@netmsg.ddnet.org",
+        game::SV_RACE_FINISH => b"racefinish@netmsg.ddnet.org",
+        game::SV_COMMAND_INFO => b"commandinfo@netmsg.ddnet.org",
+        game::SV_COMMAND_INFO_REMOVE => b"commandinfo-remove@netmsg.ddnet.org",
+        game::SV_VOTE_OPTION_GROUP_START => b"sv-vote-option-group-start@netmsg.ddnet.org",
+        game::SV_VOTE_OPTION_GROUP_END => b"sv-vote-option-group-end@netmsg.ddnet.org",
+        game::SV_COMMAND_INFO_GROUP_START => b"sv-commandinfo-group-start@netmsg.ddnet.org",
+        game::SV_COMMAND_INFO_GROUP_END => b"sv-commandinfo-group-end@netmsg.ddnet.org",
+        game::SV_CHANGE_INFO_COOLDOWN => b"change-info-cooldown@netmsg.ddnet.org",
+        game::SV_MAP_SOUND_GLOBAL => b"map-sound-global@netmsg.ddnet.org",
+        snap_obj::MY_OWN_OBJECT => b"my-own-object@heinrich5991.de",
+        snap_obj::DDNET_CHARACTER => b"character@netobj.ddnet.tw",
+        snap_obj::DDNET_PLAYER => b"player@netobj.ddnet.tw",
+        snap_obj::GAME_INFO_EX => b"gameinfo@netobj.ddnet.tw",
+        snap_obj::DDRACE_PROJECTILE => b"projectile@netobj.ddnet.tw",
+        snap_obj::DDNET_LASER => b"laser@netobj.ddnet.tw",
+        snap_obj::DDNET_PROJECTILE => b"ddnet-projectile@netobj.ddnet.tw",
+        snap_obj::DDNET_PICKUP => b"pickup@netobj.ddnet.tw",
+        snap_obj::DDNET_SPECTATOR_INFO => b"spectator-info@netobj.ddnet.org",
+        snap_obj::BIRTHDAY => b"birthday@netevent.ddnet.org",
+        snap_obj::FINISH => b"finish@netevent.ddnet.org",
+        snap_obj::MY_OWN_EVENT => b"my-own-event@heinrich5991.de",
+        snap_obj::SPEC_CHAR => b"spec-char@netobj.ddnet.tw",
+        snap_obj::SWITCH_STATE => b"switch-state@netobj.ddnet.tw",
+        snap_obj::ENTITY_EX => b"entity-ex@netobj.ddnet.tw",
+        snap_obj::MAP_SOUND_WORLD => b"map-sound-world@netevent.ddnet.org",
+        _ => return None,
+    })
+}
+
+fn query_reply(msg: &System<'_>, vital: bool) -> Option<(System<'static>, bool)> {
+    match msg {
+        System::Ping(_) => Some((System::PingReply(system::PingReply), vital)),
+        System::PingEx(ping) => Some((System::PongEx(system::PongEx { id: ping.id }), vital)),
+        System::WhatIs(query) => {
+            let uuid = query.uuid;
+            let response = match extension_name(uuid) {
+                Some(name) => System::ItIs(system::ItIs { uuid, name }),
+                None => System::IDontKnow(system::IDontKnow { uuid }),
+            };
+            Some((response, true))
+        }
+        _ => None,
+    }
+}
 
 pub struct SocketClient {
     pub socket: Socket,
@@ -113,6 +191,15 @@ impl SocketClient {
             data: &buf,
         })
     }
+    pub fn answer_query(&mut self, msg: &System<'_>, vital: bool) -> bool {
+        if let Some((reply, vital)) = query_reply(msg, vital) {
+            Self::sends_impl(reply, vital, self);
+            self.flush();
+            return true;
+        }
+        false
+    }
+
     pub fn sends<'a, S: Into<System<'a>>>(&mut self, msg: S) {
         let msg = msg.into();
         // DDNet rejects NETMSG_INPUT chunks carrying the vital flag.
@@ -285,5 +372,42 @@ impl ProxyClient {
     }
     pub fn flush(&mut self) {
         self.socket.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replies_identify_known_extensions_only() {
+        let uuid = system::MAP_DETAILS;
+        let msg = System::WhatIs(system::WhatIs { uuid });
+        let Some((System::ItIs(reply), true)) = query_reply(&msg, false) else {
+            panic!("expected a reliable extension name");
+        };
+        assert_eq!(reply.uuid, uuid);
+        assert_eq!(reply.name, b"map-details@ddnet.tw");
+
+        let uuid = uuid::Uuid::nil();
+        let msg = System::WhatIs(system::WhatIs { uuid });
+        assert!(
+            matches!(query_reply(&msg, true), Some((System::IDontKnow(reply), true)) if reply.uuid == uuid)
+        );
+    }
+
+    #[test]
+    fn ping_replies_echo_id_and_reliability() {
+        let id = uuid::Uuid::from_u128(123);
+        for vital in [false, true] {
+            let msg = System::PingEx(system::PingEx { id });
+            assert!(
+                matches!(query_reply(&msg, vital), Some((System::PongEx(reply), flag)) if reply.id == id && flag == vital)
+            );
+            let msg = System::Ping(system::Ping);
+            assert!(
+                matches!(query_reply(&msg, vital), Some((System::PingReply(_), flag)) if flag == vital)
+            );
+        }
     }
 }

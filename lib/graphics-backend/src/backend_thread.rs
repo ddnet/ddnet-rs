@@ -458,6 +458,20 @@ impl BackendThread {
             Null,
         }
 
+        fn null_stream_data() -> GraphicsStreamedData {
+            let mut vertices = Vec::with_capacity(4096);
+            vertices.resize_with(4096, Default::default);
+            let mut uniforms = PoolVec::new_without_pool();
+            // raw_as() exposes the same uniform capacity on every backend.
+            let uniform_size = GRAPHICS_MAX_UNIFORM_RENDER_COUNT * GRAPHICS_DEFAULT_UNIFORM_SIZE;
+            uniforms.resize_with(64, || {
+                GraphicsStreamedUniformData::new(GraphicsStreamedUniformRawData::Vector(
+                    vec![0; uniform_size],
+                ))
+            });
+            GraphicsStreamedData::new(GraphicsStreamVertices::Vec(vertices), uniforms)
+        }
+
         let (mut stream_data, mut next_in_use_data, mut in_use_data) = match &mut backend {
             GraphicsBackendType::Vulkan(backend) => {
                 let stream_data = backend.get_stream_data()?;
@@ -501,22 +515,7 @@ impl BackendThread {
                 )
             }
             GraphicsBackendType::Null(_) => (
-                GraphicsStreamedData::new(
-                    GraphicsStreamVertices::Vec({
-                        let mut res = Vec::with_capacity(4096);
-                        res.resize_with(4096, Default::default);
-                        res
-                    }),
-                    {
-                        let mut res = PoolVec::new_without_pool();
-                        res.resize_with(64, || {
-                            GraphicsStreamedUniformData::new(
-                                GraphicsStreamedUniformRawData::Vector(vec![0; 1024]),
-                            )
-                        });
-                        res
-                    },
-                ),
+                null_stream_data(),
                 InUseDataPerBackend::Null,
                 InUseDataPerBackend::Null,
             ),
@@ -608,25 +607,9 @@ impl BackendThread {
                                 InUseDataPerBackend::Vulkan(stream_data),
                             )
                         }
-                        GraphicsBackendType::Null(_) => (
-                            GraphicsStreamedData::new(
-                                GraphicsStreamVertices::Vec({
-                                    let mut res = Vec::with_capacity(4096);
-                                    res.resize_with(4096, Default::default);
-                                    res
-                                }),
-                                {
-                                    let mut res = PoolVec::new_without_pool();
-                                    res.resize_with(64, || {
-                                        GraphicsStreamedUniformData::new(
-                                            GraphicsStreamedUniformRawData::Vector(vec![0; 1024]),
-                                        )
-                                    });
-                                    res
-                                },
-                            ),
-                            InUseDataPerBackend::Null,
-                        ),
+                        GraphicsBackendType::Null(_) => {
+                            (null_stream_data(), InUseDataPerBackend::Null)
+                        }
                     };
 
                     sender.send(BackendThreadFrontendEvent::BuffersFromBackend {

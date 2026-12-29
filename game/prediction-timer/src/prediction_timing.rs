@@ -379,6 +379,15 @@ impl PredictionTimer {
         exp.clamp(0.0, 1.0) * x
     }
 
+    /// Discard offsets measured against the old clock after a hard resync.
+    /// Keep the RTT, frame time and packet loss history used to set the target.
+    pub fn reset_snap_timing(&mut self, timestamp: Duration) {
+        self.timing.last_snaps_average = (0.0, 0);
+        self.timing.last_forced_weight = 0.0;
+        self.timing.smooth_adjustment_time = 0.0;
+        self.timing.cur_duration_snap = timestamp;
+    }
+
     /// prepares the smooth timer adjustment based on the likeliness
     /// of effect of the snapshot being off the expected time.
     #[instrument(level = "trace", skip_all)]
