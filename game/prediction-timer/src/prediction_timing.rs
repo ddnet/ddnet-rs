@@ -107,19 +107,18 @@ impl PredictionTiming {
         self.ping_min_impl(self.calc_farsight_of_jitter())
     }
 
-    /// get's the average value
+    /// Average the populated per-second buckets in the current jitter window.
     #[instrument(level = "trace", skip_all)]
     pub fn ping_average(&self) -> Duration {
-        let count = self.calc_farsight_of_jitter_avg();
-        Duration::from_nanos(
-            (self
-                .last_secs_of_pings
-                .iter()
-                .take(count)
-                .map(|ping| ping.average.as_nanos() / ping.avg_count as u128)
-                .sum::<u128>()
-                / count as u128) as u64,
-        )
+        let buckets = self
+            .last_secs_of_pings
+            .iter()
+            .take(self.calc_farsight_of_jitter_avg());
+        let count = buckets.len();
+        let total = buckets
+            .map(|ping| ping.average.as_nanos() / ping.avg_count as u128)
+            .sum::<u128>();
+        Duration::from_nanos((total / count.max(1) as u128) as u64)
     }
 }
 
@@ -539,6 +538,22 @@ mod test {
     use textplots::{Chart, ColorPlot, Shape};
 
     use super::PredictionTimer;
+
+    #[test]
+    fn ping_average_uses_only_populated_seconds() {
+        let ms = Duration::from_millis;
+        let mut timer = PredictionTimer::new(ms(30), Duration::ZERO);
+        timer.add_ping(ms(60), ms(300));
+        timer.add_ping(ms(60), ms(1100));
+        assert_eq!(timer.calc_farsight_of_jitter_avg(), 3);
+        // The first second averages 45 ms and the second averages 60 ms.
+        assert_eq!(timer.ping_average(), Duration::from_micros(52_500));
+
+        timer.add_ping(ms(30), ms(2100));
+        assert_eq!(timer.ping_average(), ms(45));
+        timer.add_ping(ms(75), Duration::from_secs(30));
+        assert_eq!(timer.ping_average(), ms(75));
+    }
 
     #[test]
     fn jitter_tests() {
