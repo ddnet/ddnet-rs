@@ -125,6 +125,7 @@ impl PredictionTiming {
 #[derive(Debug)]
 pub struct PredictionTimer {
     timing: PredictionTiming,
+    last_packet_stats: Option<(Duration, PredictionStatsCollection)>,
 }
 
 impl PredictionTimer {
@@ -158,12 +159,9 @@ impl PredictionTimer {
                 smooth_adjustment_time: 0.0,
                 jitter_range: Duration::ZERO,
 
-                last_secs_of_packets_stats: vec![PredictionStatsCollection {
-                    packets_lost: 0,
-                    packets_sent: 0,
-                }]
-                .into(),
+                last_secs_of_packets_stats: VecDeque::new(),
             },
+            last_packet_stats: None,
         }
     }
 
@@ -269,18 +267,14 @@ impl PredictionTimer {
 
     #[instrument(level = "trace", skip_all)]
     pub fn packet_loss(&self) -> f64 {
-        self.timing
-            .last_secs_of_packets_stats
-            .iter()
-            .map(|s| s.packets_lost)
-            .sum::<u64>() as f64
-            / self
-                .timing
-                .last_secs_of_packets_stats
-                .iter()
-                .map(|s| s.packets_sent)
-                .sum::<u64>()
-                .max(1) as f64
+        let buckets = &self.timing.last_secs_of_packets_stats;
+        let sent = buckets.iter().map(|s| s.packets_sent).sum::<u64>();
+        if sent == 0 {
+            return 0.0;
+        }
+        // Loss reports can arrive after the corresponding sends leave the window.
+        let lost = buckets.iter().map(|s| s.packets_lost).sum::<u64>();
+        lost.min(sent) as f64 / sent as f64
     }
 
     fn extra_time_units_to_respect_by_packet_loss(&self) -> u32 {
@@ -323,34 +317,51 @@ impl PredictionTimer {
             .clamp(1, max_units.get() as u128) as u64
     }
 
-    /// Add current packet stats (packets sent & packets lost)
-    /// to the prediction timer.
-    /// This assumes the total number of packets lost & send, the timer
-    /// internally then calculates the current packet loss for a time period,
-    /// which the timer assumes as likely to influence the prediction.
+    /// Accumulate deltas from cumulative transport counters for the current
+    /// and previous second. The first reading establishes a baseline.
     #[instrument(level = "trace", skip_all)]
     pub fn add_packet_stats(&mut self, cur_time: Duration, packets_sent: u64, packets_lost: u64) {
-        let whole_second = cur_time.as_secs().max(self.timing.cur_whole_second_stats);
-
-        if whole_second > self.timing.cur_whole_second_stats {
-            let diff = whole_second - self.timing.cur_whole_second_stats;
-            let max_seconds = 2;
-            // only last seconds are of interest
-            self.timing
-                .last_secs_of_packets_stats
-                .truncate((max_seconds - diff.min(max_seconds)) as usize);
-            self.timing
-                .last_secs_of_packets_stats
-                .push_front(PredictionStatsCollection {
-                    packets_sent,
-                    packets_lost,
-                });
-        } else {
-            let cur_stats = &mut self.timing.last_secs_of_packets_stats[0];
-            cur_stats.packets_sent += packets_sent;
-            cur_stats.packets_lost += packets_lost;
+        if self
+            .last_packet_stats
+            .is_some_and(|(time, _)| time > cur_time)
+        {
+            return;
         }
-        self.timing.cur_whole_second_stats = whole_second;
+
+        let totals = PredictionStatsCollection {
+            packets_sent,
+            packets_lost,
+        };
+        let previous = self.last_packet_stats.replace((cur_time, totals));
+        self.timing.cur_whole_second_stats = cur_time.as_secs();
+        let buckets = &mut self.timing.last_secs_of_packets_stats;
+        let Some((previous_time, previous)) = previous else {
+            return;
+        };
+        if packets_sent < previous.packets_sent || packets_lost < previous.packets_lost {
+            // The transport reset its counters. Start a new window.
+            buckets.clear();
+            return;
+        }
+
+        let delta = PredictionStatsCollection {
+            packets_sent: packets_sent - previous.packets_sent,
+            packets_lost: packets_lost - previous.packets_lost,
+        };
+        let elapsed = cur_time.as_secs() - previous_time.as_secs();
+        if elapsed == 0
+            && let Some(current) = buckets.front_mut()
+        {
+            current.packets_sent += delta.packets_sent;
+            current.packets_lost += delta.packets_lost;
+        } else {
+            if elapsed == 1 {
+                buckets.truncate(1);
+            } else {
+                buckets.clear();
+            }
+            buckets.push_front(delta);
+        }
     }
 
     /// Give larger offsets within the jitter range more weight, up to 1 at the edge.
@@ -658,6 +669,42 @@ mod test {
         chart.y_axis();
         chart.x_axis();
         chart.display();
+    }
+
+    #[test]
+    fn packet_loss_counts_each_delta_once_and_expires() {
+        let ms = Duration::from_millis;
+        let mut timer = PredictionTimer::new(ms(10), Duration::ZERO);
+        timer.add_packet_stats(ms(0), 100, 5);
+        assert_eq!(timer.packet_loss(), 0.0);
+        timer.add_packet_stats(ms(100), 110, 6);
+        timer.add_packet_stats(ms(200), 120, 6);
+        timer.add_packet_stats(ms(300), 120, 6);
+        assert_eq!(timer.packet_loss(), 1.0 / 20.0);
+        assert_eq!(timer.extra_prediction_margin_by_packet_loss(ms(20)), ms(40));
+
+        timer.add_packet_stats(ms(1100), 150, 6);
+        assert_eq!(timer.packet_loss(), 1.0 / 50.0);
+        timer.add_packet_stats(ms(2100), 180, 6);
+        assert_eq!(timer.extra_prediction_margin_by_packet_loss(ms(20)), ms(0));
+        timer.add_packet_stats(ms(3100), 200, 7);
+        assert_eq!(timer.packet_loss(), 1.0 / 50.0);
+        timer.add_packet_stats(ms(5100), 200, 7);
+        assert_eq!(timer.packet_loss(), 0.0);
+    }
+
+    #[test]
+    fn packet_stats_ignore_stale_samples_and_rebase_after_reset() {
+        let ms = Duration::from_millis;
+        let mut timer = PredictionTimer::new(ms(10), Duration::ZERO);
+        timer.add_packet_stats(ms(100), 100, 1);
+        timer.add_packet_stats(ms(300), 120, 3);
+        timer.add_packet_stats(ms(200), 110, 1);
+        assert_eq!(timer.packet_loss(), 0.1);
+        timer.add_packet_stats(ms(400), 10, 0);
+        assert_eq!(timer.packet_loss(), 0.0);
+        timer.add_packet_stats(ms(500), 20, 2);
+        assert_eq!(timer.packet_loss(), 0.2);
     }
 
     fn jitter_tests_test(
