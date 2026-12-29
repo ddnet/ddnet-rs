@@ -107,25 +107,26 @@ impl PredictionTiming {
         self.ping_min_impl(self.calc_farsight_of_jitter())
     }
 
-    /// get's the average value
+    /// Average the populated per-second buckets in the current jitter window.
     #[instrument(level = "trace", skip_all)]
     pub fn ping_average(&self) -> Duration {
-        let count = self.calc_farsight_of_jitter_avg();
-        Duration::from_nanos(
-            (self
-                .last_secs_of_pings
-                .iter()
-                .take(count)
-                .map(|ping| ping.average.as_nanos() / ping.avg_count as u128)
-                .sum::<u128>()
-                / count as u128) as u64,
-        )
+        let buckets = self
+            .last_secs_of_pings
+            .iter()
+            .take(self.calc_farsight_of_jitter_avg());
+        let count = buckets.len();
+        let total = buckets
+            .map(|ping| ping.average.as_nanos() / ping.avg_count as u128)
+            .sum::<u128>();
+        Duration::from_nanos((total / count.max(1) as u128) as u64)
     }
 }
 
 #[derive(Debug)]
 pub struct PredictionTimer {
+    frame_time: Duration,
     timing: PredictionTiming,
+    last_packet_stats: Option<(Duration, PredictionStatsCollection)>,
 }
 
 impl PredictionTimer {
@@ -138,6 +139,7 @@ impl PredictionTimer {
     #[instrument(level = "trace", skip_all)]
     pub fn new(first_ping: Duration, cur_time: Duration) -> Self {
         Self {
+            frame_time: Duration::ZERO,
             timing: PredictionTiming {
                 last_secs_of_pings: vec![PredictionTimingCollection {
                     max: first_ping,
@@ -159,12 +161,9 @@ impl PredictionTimer {
                 smooth_adjustment_time: 0.0,
                 jitter_range: Duration::ZERO,
 
-                last_secs_of_packets_stats: vec![PredictionStatsCollection {
-                    packets_lost: 0,
-                    packets_sent: 0,
-                }]
-                .into(),
+                last_secs_of_packets_stats: VecDeque::new(),
             },
+            last_packet_stats: None,
         }
     }
 
@@ -248,6 +247,7 @@ impl PredictionTimer {
         // clamp to smth sane, anything beyond that is simply a lag outside of reach
         let time = time.clamp(Duration::ZERO, Duration::from_millis(1000 / 5));
 
+        self.frame_time = time;
         if whole_second > self.timing.cur_whole_second_frametime {
             let diff = whole_second - self.timing.cur_whole_second_frametime;
             let max_seconds = 2;
@@ -270,18 +270,14 @@ impl PredictionTimer {
 
     #[instrument(level = "trace", skip_all)]
     pub fn packet_loss(&self) -> f64 {
-        self.timing
-            .last_secs_of_packets_stats
-            .iter()
-            .map(|s| s.packets_lost)
-            .sum::<u64>() as f64
-            / self
-                .timing
-                .last_secs_of_packets_stats
-                .iter()
-                .map(|s| s.packets_sent)
-                .sum::<u64>()
-                .max(1) as f64
+        let buckets = &self.timing.last_secs_of_packets_stats;
+        let sent = buckets.iter().map(|s| s.packets_sent).sum::<u64>();
+        if sent == 0 {
+            return 0.0;
+        }
+        // Loss reports can arrive after the corresponding sends leave the window.
+        let lost = buckets.iter().map(|s| s.packets_lost).sum::<u64>();
+        lost.min(sent) as f64 / sent as f64
     }
 
     fn extra_time_units_to_respect_by_packet_loss(&self) -> u32 {
@@ -324,59 +320,70 @@ impl PredictionTimer {
             .clamp(1, max_units.get() as u128) as u64
     }
 
-    /// Add current packet stats (packets sent & packets lost)
-    /// to the prediction timer.
-    /// This assumes the total number of packets lost & send, the timer
-    /// internally then calculates the current packet loss for a time period,
-    /// which the timer assumes as likely to influence the prediction.
+    /// Accumulate deltas from cumulative transport counters for the current
+    /// and previous second. The first reading establishes a baseline.
     #[instrument(level = "trace", skip_all)]
     pub fn add_packet_stats(&mut self, cur_time: Duration, packets_sent: u64, packets_lost: u64) {
-        let whole_second = cur_time.as_secs().max(self.timing.cur_whole_second_stats);
-
-        if whole_second > self.timing.cur_whole_second_stats {
-            let diff = whole_second - self.timing.cur_whole_second_stats;
-            let max_seconds = 2;
-            // only last seconds are of interest
-            self.timing
-                .last_secs_of_packets_stats
-                .truncate((max_seconds - diff.min(max_seconds)) as usize);
-            self.timing
-                .last_secs_of_packets_stats
-                .push_front(PredictionStatsCollection {
-                    packets_sent,
-                    packets_lost,
-                });
-        } else {
-            let cur_stats = &mut self.timing.last_secs_of_packets_stats[0];
-            cur_stats.packets_sent += packets_sent;
-            cur_stats.packets_lost += packets_lost;
+        if self
+            .last_packet_stats
+            .is_some_and(|(time, _)| time > cur_time)
+        {
+            return;
         }
-        self.timing.cur_whole_second_stats = whole_second;
+
+        let totals = PredictionStatsCollection {
+            packets_sent,
+            packets_lost,
+        };
+        let previous = self.last_packet_stats.replace((cur_time, totals));
+        self.timing.cur_whole_second_stats = cur_time.as_secs();
+        let buckets = &mut self.timing.last_secs_of_packets_stats;
+        let Some((previous_time, previous)) = previous else {
+            return;
+        };
+        if packets_sent < previous.packets_sent || packets_lost < previous.packets_lost {
+            // The transport reset its counters. Start a new window.
+            buckets.clear();
+            return;
+        }
+
+        let delta = PredictionStatsCollection {
+            packets_sent: packets_sent - previous.packets_sent,
+            packets_lost: packets_lost - previous.packets_lost,
+        };
+        let elapsed = cur_time.as_secs() - previous_time.as_secs();
+        if elapsed == 0
+            && let Some(current) = buckets.front_mut()
+        {
+            current.packets_sent += delta.packets_sent;
+            current.packets_lost += delta.packets_lost;
+        } else {
+            if elapsed == 1 {
+                buckets.truncate(1);
+            } else {
+                buckets.clear();
+            }
+            buckets.push_front(delta);
+        }
     }
 
-    fn dist_ratio(x: f64, min: f64, max: f64, mid: f64) -> f64 {
-        let relative_x = mid + x;
-        let dist = if relative_x <= mid {
-            let d = mid - min;
-            if d < 0.00000001 {
-                f64::MAX
-            } else {
-                (relative_x - mid).abs() / d
-            }
-        } else {
-            let d = max - mid;
-            if d < 0.00000001 {
-                f64::MAX
-            } else {
-                (relative_x - mid).abs() / d
-            }
-        };
+    /// Give larger offsets within the jitter range more weight, up to 1 at the edge.
+    fn jitter_weight(offset: f64, min: f64, max: f64, mid: f64) -> f64 {
+        let range = if offset < 0.0 { mid - min } else { max - mid };
+        if range <= 0.0 {
+            return 1.0;
+        }
+        let distance = (offset.abs() / range).min(1.0);
+        (2.0 * (distance - 1.0)).exp()
+    }
 
-        // use expontential function
-        let alpha = 2.0;
-        let exp = (alpha * dist.clamp(0.0, 1.0) - alpha).exp();
-
-        exp.clamp(0.0, 1.0) * x
+    /// Discard offsets measured against the old clock after a hard resync.
+    /// Keep the RTT, frame time and packet loss history used to set the target.
+    pub fn reset_snap_timing(&mut self, timestamp: Duration) {
+        self.timing.last_snaps_average = (0.0, 0);
+        self.timing.last_forced_weight = 0.0;
+        self.timing.smooth_adjustment_time = 0.0;
+        self.timing.cur_duration_snap = timestamp;
     }
 
     /// prepares the smooth timer adjustment based on the likeliness
@@ -425,15 +432,8 @@ impl PredictionTimer {
                 self.timing.last_snaps_average = (0.0, 0);
             } else {
                 self.timing.last_snaps_average = (snap_diff, 1);
-                adjust_factor =
-                    Self::dist_ratio(adjust_factor, ping_min, ping_max, ping_avg) * adjust_factor;
+                adjust_factor *= Self::jitter_weight(adjust_factor, ping_min, ping_max, ping_avg);
             }
-            /*let dist_ratio = Self::dist_ratio(
-                adjust_factor,
-                ping_min.as_secs_f64(),
-                ping_max.as_secs_f64(),
-                ping_avg.as_secs_f64(),
-            );*/
             self.timing.smooth_adjustment_time = adjust_factor;
         } else {
             let (cur_average, avg_count) = &mut self.timing.last_snaps_average;
@@ -489,29 +489,19 @@ impl PredictionTimer {
         )
     }
 
-    /// How much a single frame should adjust the prediction time
+    /// Consume the current frame's correction in seconds. The rolling maximum
+    /// affects the target margin, but only elapsed time can advance the clock.
     #[instrument(level = "trace", skip_all)]
     pub fn smooth_adjustment_time(&mut self) -> f64 {
-        let frame_time = self.max_frametime().as_secs_f64().clamp(0.000001, f64::MAX);
+        let elapsed = std::mem::take(&mut self.frame_time).as_secs_f64();
+        let pending = self.timing.smooth_adjustment_time;
 
-        let fps = 1.0 / frame_time;
-
-        // 500 ms, basically ratio a lag compansates per call.
-        // Smaller values mean the lag is only considered handled
-        // when adjustment to the prediction reaches that threshold.
-        const HUNDERED_PERCENT_PER_S: f64 = 0.5;
-        // This ratio is applied to slow adjument down at a constant rate
-        const ADJUSTMENT_RATIO: f64 = 0.7;
-        // basically the minimum fps we support
-        const HUNDERED_PERCENT_PER_FPS: f64 = 50.0;
-        let perc_adjust = self.timing.smooth_adjustment_time.abs() / HUNDERED_PERCENT_PER_S;
-        let perc_fps_adjust = HUNDERED_PERCENT_PER_FPS / fps;
-
-        let perc = (perc_adjust * perc_fps_adjust * ADJUSTMENT_RATIO).clamp(0.0, 1.0);
-
-        let adjust = self.timing.smooth_adjustment_time * perc;
-        self.timing.smooth_adjustment_time *= 1.0 - perc;
-        adjust
+        // Preserve the smoothing curve (70% of a 500 ms error at 50 FPS).
+        let fraction = (0.7 * (pending.abs() / 0.5) * (elapsed * 50.0)).min(1.0);
+        // Keep predicted time monotonic and limit catch-up to one extra frame.
+        let adjustment = (pending * fraction).clamp(-elapsed, elapsed);
+        self.timing.smooth_adjustment_time -= adjustment;
+        adjustment
     }
 }
 
@@ -530,6 +520,22 @@ mod test {
     use textplots::{Chart, ColorPlot, Shape};
 
     use super::PredictionTimer;
+
+    #[test]
+    fn ping_average_uses_only_populated_seconds() {
+        let ms = Duration::from_millis;
+        let mut timer = PredictionTimer::new(ms(30), Duration::ZERO);
+        timer.add_ping(ms(60), ms(300));
+        timer.add_ping(ms(60), ms(1100));
+        assert_eq!(timer.calc_farsight_of_jitter_avg(), 3);
+        // The first second averages 45 ms and the second averages 60 ms.
+        assert_eq!(timer.ping_average(), Duration::from_micros(52_500));
+
+        timer.add_ping(ms(30), ms(2100));
+        assert_eq!(timer.ping_average(), ms(45));
+        timer.add_ping(ms(75), Duration::from_secs(30));
+        assert_eq!(timer.ping_average(), ms(75));
+    }
 
     #[test]
     fn jitter_tests() {
@@ -658,6 +664,42 @@ mod test {
         chart.display();
     }
 
+    #[test]
+    fn packet_loss_counts_each_delta_once_and_expires() {
+        let ms = Duration::from_millis;
+        let mut timer = PredictionTimer::new(ms(10), Duration::ZERO);
+        timer.add_packet_stats(ms(0), 100, 5);
+        assert_eq!(timer.packet_loss(), 0.0);
+        timer.add_packet_stats(ms(100), 110, 6);
+        timer.add_packet_stats(ms(200), 120, 6);
+        timer.add_packet_stats(ms(300), 120, 6);
+        assert_eq!(timer.packet_loss(), 1.0 / 20.0);
+        assert_eq!(timer.extra_prediction_margin_by_packet_loss(ms(20)), ms(40));
+
+        timer.add_packet_stats(ms(1100), 150, 6);
+        assert_eq!(timer.packet_loss(), 1.0 / 50.0);
+        timer.add_packet_stats(ms(2100), 180, 6);
+        assert_eq!(timer.extra_prediction_margin_by_packet_loss(ms(20)), ms(0));
+        timer.add_packet_stats(ms(3100), 200, 7);
+        assert_eq!(timer.packet_loss(), 1.0 / 50.0);
+        timer.add_packet_stats(ms(5100), 200, 7);
+        assert_eq!(timer.packet_loss(), 0.0);
+    }
+
+    #[test]
+    fn packet_stats_ignore_stale_samples_and_rebase_after_reset() {
+        let ms = Duration::from_millis;
+        let mut timer = PredictionTimer::new(ms(10), Duration::ZERO);
+        timer.add_packet_stats(ms(100), 100, 1);
+        timer.add_packet_stats(ms(300), 120, 3);
+        timer.add_packet_stats(ms(200), 110, 1);
+        assert_eq!(timer.packet_loss(), 0.1);
+        timer.add_packet_stats(ms(400), 10, 0);
+        assert_eq!(timer.packet_loss(), 0.0);
+        timer.add_packet_stats(ms(500), 20, 2);
+        assert_eq!(timer.packet_loss(), 0.2);
+    }
+
     fn jitter_tests_test(
         rtt_offset: f64,
         half_rtt_jitter_range: f64,
@@ -752,6 +794,43 @@ mod test {
     }
 
     #[test]
+    fn slow_frames_affect_the_target_but_not_subsequent_correction_speed() {
+        let ms = Duration::from_millis;
+        let measure = |first_frame| {
+            let mut timer = PredictionTimer::new(ms(30), Duration::ZERO);
+            timer.add_frametime(ms(first_frame), ms(400));
+            timer.add_frametime(ms(7), ms(407));
+            timer.add_snap(-0.025, ms(407));
+            (
+                timer.pred_max_smoothing(ms(20)),
+                timer.smooth_adjustment_time(),
+            )
+        };
+        let (normal_target, normal_step) = measure(7);
+        let (slow_target, slow_step) = measure(150);
+        assert!(slow_target > normal_target);
+        assert!(normal_step < 0.0 && normal_step > -0.007);
+        assert_eq!(slow_step, normal_step);
+    }
+
+    #[test]
+    fn clock_correction_is_bounded_by_elapsed_time_in_both_directions() {
+        let ms = Duration::from_millis;
+        for error in [-0.175, 0.175] {
+            let mut timer = PredictionTimer::new(ms(30), Duration::ZERO);
+            timer.add_snap(error, ms(400));
+            let pending = timer.smooth_adjustment_time;
+            timer.add_frametime(ms(0), ms(400));
+            assert_eq!(timer.smooth_adjustment_time(), 0.0);
+            timer.add_frametime(ms(7), ms(407));
+            let step = timer.smooth_adjustment_time();
+            assert_eq!(step, error.signum() * 0.007);
+            assert_eq!(timer.smooth_adjustment_time, pending - step);
+            assert_eq!(timer.smooth_adjustment_time(), 0.0);
+        }
+    }
+
+    #[test]
     fn many_jitter_tests() {
         let tester = |latency_off: f64, latency_jitter_half: f64| {
             fn filter_vals(vals: Vec<f64>) -> Vec<f64> {
@@ -843,5 +922,23 @@ mod test {
         tester(0.0, 0.0);
         tester(0.0, 100.0);
         tester(0.0, 600.0);
+    }
+
+    #[test]
+    fn corrections_within_jitter_preserve_direction() {
+        let ms = Duration::from_millis;
+        for error in [-0.003, 0.0, 0.003] {
+            let mut timer = PredictionTimer::new(ms(10), Duration::ZERO);
+            timer.add_ping(ms(30), ms(100));
+            timer.add_snap(error, ms(1200));
+
+            let pending = timer.smooth_adjustment_time;
+            assert_eq!(timer.last_forced_weight, 0.0);
+            if error == 0.0 {
+                assert_eq!(pending, 0.0);
+            } else {
+                assert!(pending / error > 0.0 && pending / error < 1.0);
+            }
+        }
     }
 }

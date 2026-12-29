@@ -122,7 +122,7 @@ pub struct GameMsgPipeline<'a> {
     pub shared_info: &'a Arc<LocalServerInfo>,
     pub account_info: &'a AccountInfo,
     pub ui: &'a mut UiState,
-    pub time: &'a SteadyClock,
+    pub frame_start: Duration,
     pub string_pool: &'a StringPool,
     pub spatial_chat: &'a SpatialChat,
     pub notifications: &'a mut ClientNotifications,

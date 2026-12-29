@@ -3306,7 +3306,7 @@ impl AppWithGraphics for ClientNativeImpl {
                 config_game: &mut self.config.game,
                 shared_info: &self.shared_info,
                 ui: &mut self.ui_manager.ui.ui_state,
-                time,
+                frame_start: self.cur_time,
                 string_pool: &mut self.string_pool,
                 console_entries: &self.local_console.entries,
 
@@ -3559,6 +3559,17 @@ impl AppWithGraphics for ClientNativeImpl {
                 }
             }
 
+            // Apply the correction before ticking and interpolating this frame.
+            // The next frame may be shorter than the elapsed time we just measured.
+            let adjustment = game.game_data.prediction_timer.smooth_adjustment_time();
+            let offset = Duration::from_secs_f64(adjustment.abs());
+            if adjustment < 0.0 {
+                game.game_data.last_game_tick =
+                    game.game_data.last_game_tick.saturating_sub(offset);
+            } else {
+                game.game_data.last_game_tick += offset;
+            }
+
             // do the ticks if necessary
             while is_next_tick(
                 time_for_prediction,
@@ -3658,12 +3669,6 @@ impl AppWithGraphics for ClientNativeImpl {
                 });
                 game_state.clear_events();
             }
-
-            game.game_data.last_game_tick = Duration::from_secs_f64(
-                (game.game_data.last_game_tick.as_secs_f64()
-                    + game.game_data.prediction_timer.smooth_adjustment_time())
-                .clamp(0.0, f64::MAX),
-            );
         }
 
         #[cfg(feature = "auto_updater")]
