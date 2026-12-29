@@ -124,6 +124,7 @@ impl PredictionTiming {
 
 #[derive(Debug)]
 pub struct PredictionTimer {
+    frame_time: Duration,
     timing: PredictionTiming,
     last_packet_stats: Option<(Duration, PredictionStatsCollection)>,
 }
@@ -138,6 +139,7 @@ impl PredictionTimer {
     #[instrument(level = "trace", skip_all)]
     pub fn new(first_ping: Duration, cur_time: Duration) -> Self {
         Self {
+            frame_time: Duration::ZERO,
             timing: PredictionTiming {
                 last_secs_of_pings: vec![PredictionTimingCollection {
                     max: first_ping,
@@ -245,6 +247,7 @@ impl PredictionTimer {
         // clamp to smth sane, anything beyond that is simply a lag outside of reach
         let time = time.clamp(Duration::ZERO, Duration::from_millis(1000 / 5));
 
+        self.frame_time = time;
         if whole_second > self.timing.cur_whole_second_frametime {
             let diff = whole_second - self.timing.cur_whole_second_frametime;
             let max_seconds = 2;
@@ -486,29 +489,19 @@ impl PredictionTimer {
         )
     }
 
-    /// How much a single frame should adjust the prediction time
+    /// Consume the current frame's correction in seconds. The rolling maximum
+    /// affects the target margin, but only elapsed time can advance the clock.
     #[instrument(level = "trace", skip_all)]
     pub fn smooth_adjustment_time(&mut self) -> f64 {
-        let frame_time = self.max_frametime().as_secs_f64().clamp(0.000001, f64::MAX);
+        let elapsed = std::mem::take(&mut self.frame_time).as_secs_f64();
+        let pending = self.timing.smooth_adjustment_time;
 
-        let fps = 1.0 / frame_time;
-
-        // 500 ms, basically ratio a lag compansates per call.
-        // Smaller values mean the lag is only considered handled
-        // when adjustment to the prediction reaches that threshold.
-        const HUNDERED_PERCENT_PER_S: f64 = 0.5;
-        // This ratio is applied to slow adjument down at a constant rate
-        const ADJUSTMENT_RATIO: f64 = 0.7;
-        // basically the minimum fps we support
-        const HUNDERED_PERCENT_PER_FPS: f64 = 50.0;
-        let perc_adjust = self.timing.smooth_adjustment_time.abs() / HUNDERED_PERCENT_PER_S;
-        let perc_fps_adjust = HUNDERED_PERCENT_PER_FPS / fps;
-
-        let perc = (perc_adjust * perc_fps_adjust * ADJUSTMENT_RATIO).clamp(0.0, 1.0);
-
-        let adjust = self.timing.smooth_adjustment_time * perc;
-        self.timing.smooth_adjustment_time *= 1.0 - perc;
-        adjust
+        // Preserve the smoothing curve (70% of a 500 ms error at 50 FPS).
+        let fraction = (0.7 * (pending.abs() / 0.5) * (elapsed * 50.0)).min(1.0);
+        // Keep predicted time monotonic and limit catch-up to one extra frame.
+        let adjustment = (pending * fraction).clamp(-elapsed, elapsed);
+        self.timing.smooth_adjustment_time -= adjustment;
+        adjustment
     }
 }
 
@@ -798,6 +791,43 @@ mod test {
             );
         }
         timer
+    }
+
+    #[test]
+    fn slow_frames_affect_the_target_but_not_subsequent_correction_speed() {
+        let ms = Duration::from_millis;
+        let measure = |first_frame| {
+            let mut timer = PredictionTimer::new(ms(30), Duration::ZERO);
+            timer.add_frametime(ms(first_frame), ms(400));
+            timer.add_frametime(ms(7), ms(407));
+            timer.add_snap(-0.025, ms(407));
+            (
+                timer.pred_max_smoothing(ms(20)),
+                timer.smooth_adjustment_time(),
+            )
+        };
+        let (normal_target, normal_step) = measure(7);
+        let (slow_target, slow_step) = measure(150);
+        assert!(slow_target > normal_target);
+        assert!(normal_step < 0.0 && normal_step > -0.007);
+        assert_eq!(slow_step, normal_step);
+    }
+
+    #[test]
+    fn clock_correction_is_bounded_by_elapsed_time_in_both_directions() {
+        let ms = Duration::from_millis;
+        for error in [-0.175, 0.175] {
+            let mut timer = PredictionTimer::new(ms(30), Duration::ZERO);
+            timer.add_snap(error, ms(400));
+            let pending = timer.smooth_adjustment_time;
+            timer.add_frametime(ms(0), ms(400));
+            assert_eq!(timer.smooth_adjustment_time(), 0.0);
+            timer.add_frametime(ms(7), ms(407));
+            let step = timer.smooth_adjustment_time();
+            assert_eq!(step, error.signum() * 0.007);
+            assert_eq!(timer.smooth_adjustment_time, pending - step);
+            assert_eq!(timer.smooth_adjustment_time(), 0.0);
+        }
     }
 
     #[test]
