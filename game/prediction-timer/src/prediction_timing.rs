@@ -353,29 +353,14 @@ impl PredictionTimer {
         self.timing.cur_whole_second_stats = whole_second;
     }
 
-    fn dist_ratio(x: f64, min: f64, max: f64, mid: f64) -> f64 {
-        let relative_x = mid + x;
-        let dist = if relative_x <= mid {
-            let d = mid - min;
-            if d < 0.00000001 {
-                f64::MAX
-            } else {
-                (relative_x - mid).abs() / d
-            }
-        } else {
-            let d = max - mid;
-            if d < 0.00000001 {
-                f64::MAX
-            } else {
-                (relative_x - mid).abs() / d
-            }
-        };
-
-        // use expontential function
-        let alpha = 2.0;
-        let exp = (alpha * dist.clamp(0.0, 1.0) - alpha).exp();
-
-        exp.clamp(0.0, 1.0) * x
+    /// Give larger offsets within the jitter range more weight, up to 1 at the edge.
+    fn jitter_weight(offset: f64, min: f64, max: f64, mid: f64) -> f64 {
+        let range = if offset < 0.0 { mid - min } else { max - mid };
+        if range <= 0.0 {
+            return 1.0;
+        }
+        let distance = (offset.abs() / range).min(1.0);
+        (2.0 * (distance - 1.0)).exp()
     }
 
     /// Discard offsets measured against the old clock after a hard resync.
@@ -433,15 +418,8 @@ impl PredictionTimer {
                 self.timing.last_snaps_average = (0.0, 0);
             } else {
                 self.timing.last_snaps_average = (snap_diff, 1);
-                adjust_factor =
-                    Self::dist_ratio(adjust_factor, ping_min, ping_max, ping_avg) * adjust_factor;
+                adjust_factor *= Self::jitter_weight(adjust_factor, ping_min, ping_max, ping_avg);
             }
-            /*let dist_ratio = Self::dist_ratio(
-                adjust_factor,
-                ping_min.as_secs_f64(),
-                ping_max.as_secs_f64(),
-                ping_avg.as_secs_f64(),
-            );*/
             self.timing.smooth_adjustment_time = adjust_factor;
         } else {
             let (cur_average, avg_count) = &mut self.timing.last_snaps_average;
@@ -867,5 +845,23 @@ mod test {
         tester(0.0, 0.0);
         tester(0.0, 100.0);
         tester(0.0, 600.0);
+    }
+
+    #[test]
+    fn corrections_within_jitter_preserve_direction() {
+        let ms = Duration::from_millis;
+        for error in [-0.003, 0.0, 0.003] {
+            let mut timer = PredictionTimer::new(ms(10), Duration::ZERO);
+            timer.add_ping(ms(30), ms(100));
+            timer.add_snap(error, ms(1200));
+
+            let pending = timer.smooth_adjustment_time;
+            assert_eq!(timer.last_forced_weight, 0.0);
+            if error == 0.0 {
+                assert_eq!(pending, 0.0);
+            } else {
+                assert!(pending / error > 0.0 && pending / error < 1.0);
+            }
+        }
     }
 }
