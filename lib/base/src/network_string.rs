@@ -1,7 +1,7 @@
 use hiarc::Hiarc;
 use pool::traits::Recyclable;
 use serde::{Serialize, de};
-use std::{fmt::Display, ops::Deref};
+use std::{fmt::Display, ops::Deref, str::FromStr};
 
 use thiserror::Error;
 
@@ -102,6 +102,14 @@ impl<const MAX_LENGTH: usize> TryFrom<String> for NetworkString<MAX_LENGTH> {
     }
 }
 
+impl<const MAX_LENGTH: usize> FromStr for NetworkString<MAX_LENGTH> {
+    type Err = NetworkStringError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 impl<const MAX_LENGTH: usize> TryFrom<&str> for NetworkString<MAX_LENGTH> {
     type Error = NetworkStringError;
 
@@ -190,6 +198,14 @@ impl<'de, const MAX_LENGTH: usize> de::Deserialize<'de> for NetworkReducedAsciiS
                 })
                 .map(|_| Self(inner))
         })
+    }
+}
+
+impl<const MAX_LENGTH: usize> FromStr for NetworkReducedAsciiString<MAX_LENGTH> {
+    type Err = NetworkAsciiStringError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
     }
 }
 
